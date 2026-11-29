@@ -1,12 +1,14 @@
-import { repairCardInstallments } from '../domain/installments';
+import { dueForCardPurchase, repairCardInstallments } from '../domain/installments';
+import { autoPayDue, canPayInvoice, cardBills, undoablePayments } from '../domain/bills';
+import { deletionPlan, ignoredEntry, type DeleteScope } from '../domain/deletion';
 import { planCardMerge } from '../domain/cardmerge';
 import { useSyncExternalStore } from 'react';
-import type { AppData, Cents, CollectionName, CryptoOperation, ImportBatch, DividendEvent, HistoryPoint, MarketHistory, Operation, Settings, Transaction, Transfer, ISODate, Goal } from '../lib/types';
+import type { AppData, Cents, CollectionName, CryptoOperation, ImportBatch, DividendEvent, HistoryPoint, MarketHistory, Operation, Settings, Transaction, Transfer, ISODate, Goal, IgnoredBankItem } from '../lib/types';
 import { DATA_KEYS, DEFAULT_SETTINGS, emptyData } from '../lib/defaults';
 import { todayISO, monthOf, nowISOTime, makeDate } from '../lib/dates';
 import { uid } from '../lib/ids';
 import * as db from '../db/db';
-import { materializeRecurrences, cardInvoiceDue, setCardMonthMode } from '../domain/ledger';
+import { materializeRecurrences, setCardMonthMode } from '../domain/ledger';
 import { notify } from '../services/haptics';
 import { makeSnapshot } from '../domain/networth';
 import { evaluateAlerts, planNotifications, salaryReceivedAlert, type ImmediateAlert } from '../domain/notifications';
@@ -265,6 +267,7 @@ export async function init(): Promise<void> {
   await ensureLinkedCards();
   await mergeBankCards();
   await repairInstallments();
+  await autoPayBankCards();
   if (isNative()) void autoRefreshDividends().then(() => autoSyncBank()).then(() => ((state.data.usdHoldings ?? []).length || (state.data.bankInvestments ?? []).some((i) => i.currency === 'USD') ? refreshDollar() : undefined)).catch(() => undefined);
 }
 
@@ -291,6 +294,8 @@ export async function rollDay(): Promise<void> {
   const made = materializeRecurrences(state.data, today);
   if (made.length > 0) await upsert('transactions', made);
   else scheduleAfterChange();
+  // virou o dia: faturas de cartão ligado ao banco que venceram são consideradas pagas (regra aprovada em 29/11/2026)
+  await autoPayBankCards();
 }
 export const lock = () => state.settings.security.enabled && set({ locked: true });
 export const unlock = () => set({ locked: false });
@@ -301,7 +306,12 @@ export function defaultAccountId(): string | undefined {
 }
 export async function saveTransaction(t: Transaction): Promise<void> {
   const card = t.cardId ? state.data.cards.find((c) => c.id === t.cardId) : undefined;
-  if (t.paymentMethod === 'credito' && card && t.status === 'pending') t = { ...t, dueDate: cardInvoiceDue(card, t.date).dueDate, accountId: undefined };
+  if (t.paymentMethod === 'credito' && card && t.status === 'pending') {
+    // F13: editar não muda a fatura de quem já tem vencimento (do banco ou da parcela); só recalcula se a data ou o cartão mudaram
+    const prev = state.data.transactions.find((x) => x.id === t.id);
+    const keep = !!prev?.dueDate && prev.date === t.date && prev.cardId === t.cardId;
+    t = { ...t, dueDate: keep ? prev!.dueDate : dueForCardPurchase(card, t, state.data), accountId: undefined };
+  }
   await upsert('transactions', t);
 }
 export async function deleteTransaction(t: Transaction, scope: 'one' | 'group' = 'one'): Promise<void> {
@@ -319,6 +329,51 @@ export async function deleteTransaction(t: Transaction, scope: 'one' | 'group' =
   }
   await remove('transactions', t.id);
 }
+/**
+ * Exclusão com escopo (F4): cópia de segurança antes de lote; lançamento do banco vai para "Ignorados" para não
+ * voltar na sincronização; recorrência pula o mês ou é encerrada.
+ */
+export async function deleteWithScope(t: Transaction, scope: DeleteScope, opts: { backup?: boolean } = {}): Promise<number> {
+  const plan = deletionPlan(t, scope, state.data, new Date().toISOString());
+  if (plan.needsBackup || opts.backup) await db.createSafetyCopy('exclusao', state.data, state.settings);
+  if (plan.ignore.length) await addIgnored(plan.ignore);
+  if (plan.recurrence) await upsert('recurrences', plan.recurrence);
+  const evs = state.data.dividends.filter((d) => plan.remove.some((x) => x.source === 'dividend' && x.refId === d.id));
+  if (evs.length) await upsert('dividends', evs.map((ev) => ({ ...ev, receivedAt: undefined, receivedTxId: undefined })));
+  await remove('transactions', plan.remove.map((x) => x.id));
+  return plan.count;
+}
+
+async function addIgnored(items: IgnoredBankItem[]): Promise<void> {
+  const cur = state.settings.bank.ignored ?? [];
+  const have = new Set(cur.map((x) => x.fitId));
+  const add = items.filter((x) => !have.has(x.fitId));
+  if (add.length) await updateSettings({ bank: { ...state.settings.bank, ignored: [...cur, ...add].slice(-2000) } });
+}
+
+/** Transferência vinda do banco desfeita: some do app e fica nos ignorados (não volta na sincronização). */
+export async function ignoreTransfer(tr: Transfer): Promise<void> {
+  if (tr.fitId) await addIgnored([ignoredEntry(tr.fitId, tr.note ?? 'Transferência', tr.amountCents, tr.date, new Date().toISOString())]);
+  await remove('transfers', tr.id);
+}
+
+/** Tira da lista de ignorados: volta na próxima sincronização (se estiver no período buscado) ou em "Refazer a importação". */
+export async function restoreIgnored(fitId: string): Promise<void> {
+  await updateSettings({ bank: { ...state.settings.bank, ignored: (state.settings.bank.ignored ?? []).filter((x) => x.fitId !== fitId) } });
+}
+
+/** Fatura que ainda não venceu, marcada como paga: você confirmou que está certo (não pergunta mais). */
+export async function keepPrepaidBill(cardId: string, dueDate: ISODate): Promise<void> {
+  const list = state.data.transactions.filter((t) => t.cardId === cardId && t.dueDate === dueDate && t.type === 'expense' && t.status === 'paid' && !t.paidVia);
+  if (list.length) await upsert('transactions', list.map((t) => ({ ...t, paidVia: 'app' as const })));
+}
+
+/** Lançamento que parece pagamento de fatura e você decidiu manter: não pergunta mais. */
+export async function keepInvoicePayment(id: string): Promise<void> {
+  const a = state.settings.analysis;
+  await updateSettings({ analysis: { ...a, keptInvoicePayments: [...new Set([...(a.keptInvoicePayments ?? []), id])] } });
+}
+
 export async function markPaid(t: Transaction, accountId?: string, date?: ISODate, amountCents?: number): Promise<void> {
   const paid: Transaction = { ...t, status: 'paid', paidDate: date ?? state.today, accountId: accountId ?? t.accountId ?? defaultAccountId(), amountCents: amountCents ?? t.amountCents };
   await upsert('transactions', paid);
@@ -327,9 +382,73 @@ export async function markPaid(t: Transaction, accountId?: string, date?: ISODat
     if (a) await fireOnce(a);
   }
 }
-export async function payInvoice(txIds: string[], accountId: string): Promise<void> {
-  const list = state.data.transactions.filter((t) => txIds.includes(t.id)).map((t) => ({ ...t, status: 'paid' as const, paidDate: state.today, accountId }));
+// ---------- faturas do cartão (Etapa 1a) ----------
+/** Cartões ligados a uma conta do banco pela conexão. */
+export function syncedCardIds(): Set<string> {
+  return new Set(Object.values(state.settings.bank.links ?? {}).filter((l) => l.kind === 'cartao' && l.id).map((l) => l.id!));
+}
+/** Faturas informadas pelo banco para o cartão (vencimento, fechamento, total). */
+export function bankBillsFor(cardId: string): { dueDate: ISODate; closingDate?: ISODate; totalCents: Cents }[] {
+  const pluggyId = Object.entries(state.settings.bank.links ?? {}).find(([, l]) => l.kind === 'cartao' && l.id === cardId)?.[0];
+  return (pluggyId && state.bank.bills?.[pluggyId]) || [];
+}
+const findBill = (cardId: string, dueDate: ISODate) => cardBills(state.data, cardId, state.today, bankBillsFor(cardId)).find((b) => b.dueDate === dueDate);
+
+/**
+ * Paga a fatura pelo app: só fatura fechada ou vencida (nunca futura nem aberta). Debita a conta escolhida hoje,
+ * marca como "paga pelo app" (para poder desfazer) e faz cópia de segurança antes. Devolve o erro, se houver.
+ */
+export async function payInvoice(cardId: string, dueDate: ISODate, accountId: string): Promise<string | null> {
+  const bill = findBill(cardId, dueDate);
+  if (!bill) return 'Fatura não encontrada.';
+  if (!canPayInvoice(bill.status)) return bill.status === 'paga' ? 'Esta fatura já está paga.' : 'Só dá para pagar fatura fechada ou vencida.';
+  if (!state.data.accounts.some((a) => a.id === accountId)) return 'Escolha a conta que paga a fatura.';
+  const list = bill.items.filter((t) => t.type === 'expense' && t.status === 'pending').map((t) => ({ ...t, status: 'paid' as const, paidDate: state.today, accountId, paidVia: 'app' as const }));
+  if (!list.length) return 'Nada a pagar nesta fatura.';
+  await db.createSafetyCopy('fatura', state.data, state.settings);
   await upsert('transactions', list);
+  return null;
+}
+
+/** Cartão ligado ao banco com fatura vencida antes da regra automática: marcar como paga no dia do vencimento. */
+export async function markInvoicePaidAtDue(cardId: string, dueDate: ISODate): Promise<string | null> {
+  const bill = findBill(cardId, dueDate);
+  if (!bill || bill.status !== 'vencida') return 'Só fatura vencida pode ser marcada como paga no vencimento.';
+  const card = state.data.cards.find((c) => c.id === cardId);
+  if (!card?.accountId) return 'Defina a conta que paga este cartão em Ajustes → Cartões.';
+  const list = bill.items.filter((t) => t.type === 'expense' && t.status === 'pending').map((t) => ({ ...t, status: 'paid' as const, paidDate: dueDate, accountId: card.accountId, paidVia: 'vencimento' as const }));
+  await db.createSafetyCopy('fatura', state.data, state.settings);
+  await upsert('transactions', list);
+  return null;
+}
+
+/** Desfaz o pagamento de uma fatura (só o que o app marcou como pago, ou compras de fatura que ainda não venceu). */
+export async function undoInvoicePayment(cardId: string, dueDate: ISODate): Promise<string | null> {
+  const bill = findBill(cardId, dueDate);
+  const list = bill ? undoablePayments(bill.items, dueDate, state.today) : [];
+  if (!list.length) return 'Não há pagamento feito pelo app nesta fatura para desfazer.';
+  await db.createSafetyCopy('fatura', state.data, state.settings);
+  await upsert('transactions', list.map((t) => ({ ...t, status: 'pending' as const, paidDate: undefined, accountId: undefined, paidVia: 'desfeito' as const })));
+  return null;
+}
+
+/**
+ * Decisão do dono (29/11/2026): fatura de cartão ligado ao banco é considerada paga no vencimento, só para as que
+ * vencem a partir do dia em que esta regra entrou (as anteriores ficam como estão, para você decidir).
+ */
+export async function autoPayBankCards(): Promise<number> {
+  const bank = state.settings.bank;
+  const synced = syncedCardIds();
+  if (!synced.size || !state.data.cards.some((c) => synced.has(c.id))) return 0; // sem cartão ligado ao banco: nada a fazer
+  if (!bank.autoPaySince) {
+    await updateSettings({ bank: { ...bank, autoPaySince: state.today } });
+    return 0;
+  }
+  const list = autoPayDue(state.data, synced, bank.autoPaySince, state.today);
+  if (!list.length) return 0;
+  await db.createSafetyCopy('fatura', state.data, state.settings);
+  await upsert('transactions', list);
+  return list.length;
 }
 export async function deleteRecurrence(id: string): Promise<void> {
   const pend = state.data.transactions.filter((t) => t.recurrenceId === id && t.status === 'pending').map((t) => t.id);
@@ -787,7 +906,8 @@ export async function syncBank(): Promise<{ imported: number; accounts: number; 
       const rows = preview.map((r) => {
         const kind = target.kind === 'conta' && r.include ? neutralKind(r.row.bankCategory, r.row.description) : null;
         if (!kind || target.kind !== 'conta') return r;
-        if (!(r.row.fitId && (state.data.transfers ?? []).some((t) => t.fitId === r.row.fitId))) {
+        const ignoredFit = !!r.row.fitId && (state.settings.bank.ignored ?? []).some((x) => x.fitId === r.row.fitId);
+        if (!ignoredFit && !(r.row.fitId && (state.data.transfers ?? []).some((t) => t.fitId === r.row.fitId))) {
           const out = r.type === 'expense';
           moves.push({ id: uid('tr_'), fromAccountId: out ? target.accountId : '', toAccountId: out ? '' : target.accountId, amountCents: r.amountCents, date: r.row.date, note: r.row.description.slice(0, 80), kind, importId: id, fitId: r.row.fitId, createdAt: Date.now() + moves.length });
         }
@@ -826,6 +946,7 @@ export async function syncBank(): Promise<{ imported: number; accounts: number; 
     }
   }
   await repairInstallments();
+  await autoPayBankCards();
   await saveBank({ bills, investReport, report, lastAttempt: attempt, lastSyncByAccount: lastByAcc, ...(errors.length && !accountsDone ? { error: errors[0] } : { lastOkAt: attempt, error: undefined }) });
   return { imported, accounts: accountsDone, errors };
 }
@@ -842,7 +963,8 @@ async function syncCardDays(cardId: string, list: { dueDate: ISODate; closingDat
   await upsert('cards', fixed);
   // compras pendentes que o banco ainda não pôs em fatura: vencimento recalculado com os dias certos
   const known = new Set(list.map((b) => b.dueDate));
-  const upd = state.data.transactions.filter((t) => t.cardId === cardId && t.status === 'pending' && t.type === 'expense' && (!t.dueDate || !known.has(t.dueDate))).map((t) => ({ ...t, dueDate: cardInvoiceDue(fixed, t.date).dueDate }));
+  const cards = state.data.cards.map((c) => (c.id === cardId ? fixed : c));
+  const upd = state.data.transactions.filter((t) => t.cardId === cardId && t.status === 'pending' && t.type === 'expense' && (!t.dueDate || !known.has(t.dueDate))).map((t) => ({ ...t, dueDate: dueForCardPurchase(fixed, t, { ...state.data, cards }) }));
   if (upd.length) await upsert('transactions', upd);
 }
 

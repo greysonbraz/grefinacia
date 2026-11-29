@@ -65,7 +65,7 @@ Base: auditoria visual de 28/11, vídeo de uso de 29/11 (2 min, 83 quadros anali
 | Etapa | Escopo |
 |---|---|
 | 0 | Merge 1.28.0 no `main` — **feito em 29/11 (PR nº 15, `3e88953`)** |
-| 1a | Correções de dinheiro: F1, F2, F4 |
+| 1a | Correções de dinheiro: F1, F2, F4 (+ F13 e F14, encontrados ao preparar a etapa: editar parcela ou mudar os dias do cartão devolvia a parcela à primeira fatura) — **concluída em 29/11 na branch `claude/etapa-1a-correcoes` (1.29.0), aguardando aprovação** |
 | 1b | Previsão e classificação: F3, F7, F8, F9 |
 | 1c | Dividendos e banco: F5, F6, F10 |
 | A | Base visual: V1, V2, V3, V4, V9, V10 |

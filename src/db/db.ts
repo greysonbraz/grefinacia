@@ -20,7 +20,7 @@ const SAFETY = 'safety';
 /** Quantas cópias automáticas ficam guardadas; a mais antiga sai quando entra uma nova. */
 export const MAX_SAFETY_COPIES = 3;
 
-export type SafetyReason = 'atualizacao' | 'restauracao' | 'importacao' | 'sincronizacao';
+export type SafetyReason = 'atualizacao' | 'restauracao' | 'importacao' | 'sincronizacao' | 'exclusao' | 'fatura';
 
 /** Retrato completo dos dados, guardado no próprio aparelho antes de uma operação que substitui ou transforma tudo. */
 export interface SafetyCopy {
@@ -76,10 +76,12 @@ export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
       ...s.bank,
       items: Array.isArray(s.bank?.items) ? s.bank.items.filter((i) => i && typeof i.itemId === 'string' && i.itemId.trim()).slice(0, 10) : [],
       links: s.bank?.links && typeof s.bank.links === 'object' && !Array.isArray(s.bank.links) ? s.bank.links : {},
+      ignored: Array.isArray(s.bank?.ignored) ? s.bank.ignored.filter((i) => i && typeof i.fitId === 'string' && i.fitId && typeof i.date === 'string').slice(-2000) : [],
+      autoPaySince: typeof s.bank?.autoPaySince === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.bank.autoPaySince) ? s.bank.autoPaySince : undefined,
     },
     challenges: Array.isArray(s.challenges) ? s.challenges.filter((c) => c && typeof c.id === 'string' && ['sem-gasto', 'limite', 'guardar'].includes(c.kind) && typeof c.start === 'string' && Number.isFinite(c.days) && c.days > 0).slice(-50) : [],
     importRules: Array.isArray(s.importRules) ? s.importRules.filter((r) => r && typeof r.pattern === 'string' && r.pattern && typeof r.categoryId === 'string').slice(-300) : [],
-    analysis: { ignoredDuplicates: Array.isArray(s.analysis?.ignoredDuplicates) ? s.analysis.ignoredDuplicates.filter((x) => typeof x === 'string').slice(-500) : [] },
+    analysis: { ignoredDuplicates: Array.isArray(s.analysis?.ignoredDuplicates) ? s.analysis.ignoredDuplicates.filter((x) => typeof x === 'string').slice(-500) : [], keptInvoicePayments: Array.isArray(s.analysis?.keptInvoicePayments) ? s.analysis.keptInvoicePayments.filter((x) => typeof x === 'string').slice(-500) : [] },
     budgets: { ...s.budgets },
   };
 }

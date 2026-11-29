@@ -1,18 +1,20 @@
 import { useMemo, useState } from 'react';
-import { Plus, Search, Repeat, CreditCard, FileUp, ArrowDownLeft, ArrowUpRight, ArrowLeftRight, ChevronDown, ChevronRight, SlidersHorizontal, X, ScanText, QrCode } from 'lucide-react';
+import { Plus, Search, Repeat, CreditCard, FileUp, ArrowDownLeft, ArrowUpRight, ArrowLeftRight, ChevronDown, ChevronRight, SlidersHorizontal, X, ScanText, QrCode, TriangleAlert } from 'lucide-react';
 import { ImportStatement } from './Import';
 import { CardBills } from './CardBills';
 import { Agenda } from './Agenda';
 import { TransferForm } from './Settings';
-import { defaultAccountId, deleteRecurrence, deleteTransaction, markPaid, payInvoice, remove, rollDay, saveTransaction, toast, updateSettings, upsert, useStore } from '../state/store';
+import { bankBillsFor, defaultAccountId, deleteRecurrence, deleteWithScope, ignoreTransfer, keepInvoicePayment, keepPrepaidBill, markPaid, remove, rollDay, saveTransaction, syncedCardIds, toast, undoInvoicePayment, updateSettings, upsert, useStore } from '../state/store';
+import { canPayInvoice, cardBills, featuredBill, INVOICE_STATUS_LABEL, prepaidFutureBills } from '../domain/bills';
+import { deleteScopes, deletionPlan, fromBank, type DeleteScope } from '../domain/deletion';
 import type { PaymentMethod, Transaction, Transfer, TxKind, TxType } from '../lib/types';
 import { KIND_DEFAULT_CATEGORY, KIND_LABEL, PAYMENT_LABEL } from '../lib/categories';
 import { formatBoletoLine, parseBoleto } from '../domain/boleto';
 import { centsToInput, formatBRL, parseMoney } from '../lib/money';
 import { formatDateBR, formatDayMonth, lastMonths, monthOf, monthShort, weekdayShort } from '../lib/dates';
-import { buildInstallments, costMonth, effectiveDue, monthSummary, openInvoices } from '../domain/ledger';
+import { buildInstallments, costMonth, effectiveDue, monthSummary } from '../domain/ledger';
 import { uid } from '../lib/ids';
-import { suggestCategory } from '../domain/importer';
+import { invoicePaymentSuspects, looksLikeInvoicePayment, suggestCategory } from '../domain/importer';
 import { PERIOD_LABEL, periodRange, txContext, type Period } from '../domain/period';
 import { categoryTxs, GROUPS, groupOf, monthSubscriptions, recategorize } from '../domain/catview';
 import { installmentPlans, parcelOf } from '../domain/installments';
@@ -67,7 +69,6 @@ export function Transactions({ initial }: { initial?: string } = {}) {
     const tr: Item[] = (data.transfers ?? []).filter((t) => inScope(t.date, t.note ?? '') && trOk(t)).map((t) => ({ kind: 'tr', t }));
     return [...tx, ...tr].sort((a, b) => listDate(b.t).localeCompare(listDate(a.t)) || b.t.createdAt - a.t.createdAt);
   }, [data.transactions, data.transfers, ym, filter, q, extra, range?.from, range?.to]);
-  const invoices = useMemo(() => openInvoices(data), [data]);
   const groups = useMemo(() => { const m = new Map<string, Item[]>(); for (const it of items) m.set(listDate(it.t), [...(m.get(listDate(it.t)) ?? []), it]); return [...m.entries()]; }, [items]);
   const dayNet = (list: Item[]) => list.reduce((s, it) => (it.kind === 'tx' ? s + (it.t.type === 'income' ? it.t.amountCents : -it.t.amountCents) : s), 0);
 
@@ -91,22 +92,7 @@ export function Transactions({ initial }: { initial?: string } = {}) {
 
       {view === 'lista' && (
         <>
-          {(invoices.length > 0 || data.cards.length > 0) && (
-            <div className="group">
-              {invoices.map((inv) => {
-                const card = data.cards.find((c) => c.id === inv.cardId);
-                const late = inv.dueDate < today;
-                return (
-                  <div className="row" key={inv.cardId + inv.dueDate}>
-                    <div className="ic"><CreditCard size={18} /></div>
-                    <div className="mid"><div className="t">Fatura {card?.name ?? ''}</div><div className={'s ' + (late ? 'neg' : '')}>{late ? 'Venceu' : 'Vence'} em {formatDateBR(inv.dueDate)} · <span className="num">{formatBRL(inv.totalCents)}</span></div></div>
-                    <button className="btn sm" onClick={async () => { const acc = card?.accountId ?? defaultAccountId(); if (!acc) return toast('Cadastre uma conta em Ajustes', 'err'); await payInvoice(inv.txIds, acc); toast('Fatura paga'); }}>Pagar</button>
-                  </div>
-                );
-              })}
-              {data.cards.length > 0 && <button className="row link" onClick={() => setBills(true)}><div className="ic"><CreditCard size={18} /></div><div className="mid"><div className="t">Faturas do cartão</div><div className="s">mês a mês, como no banco</div></div><ChevronRight size={18} /></button>}
-            </div>
-          )}
+          <InvoiceStrip onOpenBills={() => setBills(true)} />
           {bills && <CardBills onClose={() => setBills(false)} />}
           <div className="searchbar">
             <label className="field" style={{ position: 'relative', margin: 0, flex: 1 }}>
@@ -186,7 +172,7 @@ export function Transactions({ initial }: { initial?: string } = {}) {
         </div>
       )}
       <button className="fab" onClick={() => setEdit('new')} aria-label="Nova movimentação"><Plus size={26} /></button>
-      {edit && <TxForm tx={edit === 'new' ? null : edit} startType={initial === 'nova-receita' && edit === 'new' ? 'income' : 'expense'} onClose={() => setEdit(null)} />}
+      {edit && <TxForm tx={edit === 'new' ? null : edit} startType={initial === 'nova-receita' && edit === 'new' ? 'income' : 'expense'} onClose={() => setEdit(null)} onOpenBills={() => setBills(true)} />}
     </div>
   );
 }
@@ -268,7 +254,9 @@ function TxCharts({ ym }: { ym: string }) {
   );
 }
 
-function TxForm({ tx, onClose, startType = 'expense' }: { tx: Transaction | null; onClose: () => void; startType?: TxType }) {
+function TxForm({ tx, onClose, startType = 'expense', onOpenBills }: { tx: Transaction | null; onClose: () => void; startType?: TxType; onOpenBills?: () => void }) {
+  const [warnInvoice, setWarnInvoice] = useState<'off' | 'show' | 'ok'>('off');
+  const [deleting, setDeleting] = useState(false);
   const data = useStore((s) => s.data);
   const today = useStore((s) => s.today);
   const [type, setType] = useState<TxType>(tx?.type ?? startType);
@@ -380,6 +368,8 @@ function TxForm({ tx, onClose, startType = 'expense' }: { tx: Transaction | null
     if (!desc.trim()) return setErr('Informe uma descrição.');
     if (!cents || cents <= 0) return setErr('Informe um valor maior que zero.');
     if (credit && !cardId) return setErr('Cadastre um cartão em Ajustes → Contas e cartões.');
+    // F2: pagamento de fatura lançado como gasto conta duas vezes (as compras do cartão já contam)
+    if (type === 'expense' && warnInvoice !== 'ok' && looksLikeInvoicePayment(desc) && !(tx && looksLikeInvoicePayment(tx.description))) return setWarnInvoice('show');
     const card = credit ? data.cards.find((c) => c.id === cardId) : undefined;
     const base = { notes: notes.trim() || undefined, type, kind, description: desc.trim(), amountCents: cents, categoryId, paymentMethod: method, accountId: credit ? undefined : accountId || undefined, cardId: credit ? cardId : undefined, boletoLine: type === 'expense' && !credit ? boletoLine() : undefined };
     if (tx) {
@@ -435,15 +425,29 @@ function TxForm({ tx, onClose, startType = 'expense' }: { tx: Transaction | null
       {!credit && kind !== 'parcelada' && <SwitchRow title={type === 'income' ? 'Já recebi' : 'Já paguei'} sub="Desligado, fica como pendente e não altera o saldo" on={paid} onChange={setPaid} />}
       {credit && <div className="note">Compras no crédito entram na fatura e só saem do saldo quando ela é paga.</div>}
       {!tx && kind !== 'parcelada' && <SwitchRow title="Repetir todo mês" sub="Cria o lançamento automaticamente nos próximos meses" on={repeat} onChange={setRepeat} />}
+      {warnInvoice === 'show' && (
+        <div className="alert warn" role="alert" style={{ marginTop: 8 }}>
+          <TriangleAlert size={20} />
+          <div>
+            <div className="t">Isso parece o pagamento da fatura</div>
+            <div className="s">As compras do cartão já contam no mês da fatura. Lançar o pagamento como gasto conta o mesmo dinheiro duas vezes.</div>
+            <div className="btnrow" style={{ marginTop: 8 }}>
+              {onOpenBills && <button className="btn sm" onClick={() => { onClose(); onOpenBills(); }}>Ir para a fatura</button>}
+              <button className="btn ghost sm" onClick={() => { setWarnInvoice('ok'); }}>Lançar mesmo assim</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {warnInvoice === 'ok' && <div className="hint" style={{ margin: '6px 0' }}>Toque em Salvar para lançar mesmo assim.</div>}
       {err && <div className="neg" role="alert" style={{ margin: '8px 0' }}>{err}</div>}
       <div className="btnrow"><button className="btn" onClick={save}>Salvar</button></div>
       {tx && (
         <div className="btnrow">
           {tx.status === 'pending' && !credit && <button className="btn ghost" onClick={async () => { await markPaid(tx); toast(tx.type === 'income' ? 'Marcado como recebido' : 'Marcado como pago'); onClose(); }}>{tx.type === 'income' ? 'Recebi' : 'Paguei'}</button>}
-          <button className="btn danger" onClick={async () => { await deleteTransaction(tx); toast('Movimentação excluída'); onClose(); }}>Excluir</button>
-          {tx.installment && tx.installment.number < tx.installment.total && <button className="btn danger" onClick={async () => { await deleteTransaction(tx, 'group'); toast('Parcelas excluídas'); onClose(); }}>Excluir esta e as próximas</button>}
+          <button className="btn danger" onClick={() => setDeleting(true)}>{fromBank(tx) ? 'Ignorar' : 'Excluir'}</button>
         </div>
       )}
+      {deleting && tx && <DeleteSheet t={tx} onClose={() => setDeleting(false)} onDone={onClose} />}
     </Sheet>
   );
 }
@@ -493,7 +497,8 @@ function MoveSheet({ t, onClose }: { t: Transfer; onClose: () => void }) {
       {t.note && <div className="kv"><span>Descrição</span><b>{t.note}</b></div>}
       {batch && <div className="kv"><span>Origem</span><b>{batch.fileName}</b></div>}
       <div className="note">Não conta como receita nem despesa: o dinheiro só mudou de lugar.</div>
-      <div className="btnrow"><button className="btn danger" onClick={async () => { if (typeof window.confirm === 'function' && !window.confirm('Desfazer esta transferência? O saldo da conta volta ao que era.')) return; await remove('transfers', t.id); toast('Transferência desfeita'); onClose(); }}>Desfazer</button></div>
+      <div className="btnrow"><button className="btn danger" onClick={async () => { if (typeof window.confirm === 'function' && !window.confirm('Desfazer esta transferência? O saldo da conta volta ao que era.')) return; if (t.fitId) await ignoreTransfer(t); else await remove('transfers', t.id); toast(t.fitId ? 'Transferência ignorada (não volta na sincronização)' : 'Transferência desfeita'); onClose(); }}>{t.fitId ? 'Ignorar' : 'Desfazer'}</button></div>
+      {t.fitId && <div className="hint">Veio do banco: fica em Ajustes → Conexão bancária → Ignorados, onde dá para restaurar.</div>}
     </Sheet>
   );
 }
@@ -503,6 +508,7 @@ function TxDetail({ id, onClose, onEdit, onOpen }: { id: string; onClose: () => 
   const data = useStore((s) => s.data);
   const today = useStore((s) => s.today);
   const t = data.transactions.find((x) => x.id === id);
+  const [deleting, setDeleting] = useState(false);
   if (!t) return null;
   const c = data.categories.find((x) => x.id === t.categoryId);
   const ctx = txContext(data, t);
@@ -550,8 +556,9 @@ function TxDetail({ id, onClose, onEdit, onOpen }: { id: string; onClose: () => 
       <div className="btnrow">
         {t.status === 'pending' && !t.cardId && <button className="btn" onClick={async () => { await markPaid(t); toast(t.type === 'income' ? 'Marcado como recebido' : 'Marcado como pago'); }}>{t.type === 'income' ? 'Recebi' : 'Paguei'}</button>}
         <button className="btn ghost" onClick={() => onEdit(t)}>Editar</button>
-        <button className="btn danger" onClick={async () => { if (typeof window.confirm === 'function' && !window.confirm('Excluir esta movimentação?')) return; await deleteTransaction(t); toast('Movimentação excluída'); onClose(); }}>Excluir</button>
+        <button className="btn danger" onClick={() => setDeleting(true)}>{fromBank(t) ? 'Ignorar' : 'Excluir'}</button>
       </div>
+      {deleting && <DeleteSheet t={t} onClose={() => setDeleting(false)} onDone={onClose} />}
     </Full>
   );
 }
@@ -653,5 +660,146 @@ function RecurringExtras() {
         </div>
       )}
     </>
+  );
+}
+
+/**
+ * Faturas em Movimentações (Etapa 1a): só a fatura em destaque de cada cartão (vencida, fechada, aberta ou a
+ * próxima) e "Ver todas as faturas". Pagar fica na tela da fatura, com confirmação. Avisos de revisão no topo.
+ */
+function InvoiceStrip({ onOpenBills }: { onOpenBills: () => void }) {
+  const data = useStore((s) => s.data);
+  const today = useStore((s) => s.today);
+  const kept = useStore((s) => s.settings.analysis.keptInvoicePayments);
+  useStore((s) => s.bank);
+  const [open, setOpen] = useState<{ cardId: string; dueDate?: string } | null>(null);
+  const [review, setReview] = useState<'suspects' | 'prepaid' | null>(null);
+  const synced = syncedCardIds();
+  const rows = data.cards.map((card) => {
+    const bills = cardBills(data, card.id, today, bankBillsFor(card.id));
+    return { card, count: bills.length, featured: featuredBill(bills) };
+  }).filter((r) => r.count > 0);
+  const total = rows.reduce((s, r) => s + r.count, 0);
+  const prepaid = prepaidFutureBills(data, today);
+  const suspects = invoicePaymentSuspects(data, kept ?? []);
+  if (!data.cards.length) return null;
+  return (
+    <>
+      {suspects.length > 0 && (
+        <button className="alert warn" onClick={() => setReview('suspects')}>
+          <TriangleAlert size={20} />
+          <div><div className="t">{suspects.length === 1 ? '1 lançamento parece' : `${suspects.length} lançamentos parecem`} pagamento de fatura</div><div className="s">Pode estar contando o mesmo dinheiro duas vezes. Toque para revisar.</div></div>
+        </button>
+      )}
+      {prepaid.length > 0 && (
+        <button className="alert warn" onClick={() => setReview('prepaid')}>
+          <TriangleAlert size={20} />
+          <div><div className="t">{prepaid.length === 1 ? '1 fatura que ainda não venceu está' : `${prepaid.length} faturas que ainda não venceram estão`} marcada{prepaid.length === 1 ? '' : 's'} como paga{prepaid.length === 1 ? '' : 's'}</div><div className="s">Pode ter sido um toque em Pagar antes da hora. Toque para revisar.</div></div>
+        </button>
+      )}
+      <div className="group">
+        {rows.map(({ card, featured }) => featured && (
+          <button className="row" key={card.id} onClick={() => setOpen({ cardId: card.id, dueDate: featured.dueDate })}>
+            <div className="ic"><CreditCard size={18} /></div>
+            <div className="mid"><div className="t">Fatura {card.name}</div><div className="s">Vence {formatDateBR(featured.dueDate)}{synced.has(card.id) && featured.status !== 'vencida' ? ' · paga pelo banco' : canPayInvoice(featured.status) ? ' · disponível para pagar' : ''}</div></div>
+            <div className="end"><div className="num">{formatBRL(featured.totalCents)}</div><span className={'badge ' + (featured.status === 'vencida' ? 'bad' : featured.status === 'fechada' ? 'warn' : featured.status === 'paga' ? 'good' : '')}>{INVOICE_STATUS_LABEL[featured.status]}</span></div>
+          </button>
+        ))}
+        <button className="row link" onClick={() => (rows.length === 1 ? setOpen({ cardId: rows[0].card.id }) : onOpenBills())}><div className="ic"><CreditCard size={18} /></div><div className="mid"><div className="t">Ver todas as faturas</div><div className="s">{total} {total === 1 ? 'fatura' : 'faturas'}, mês a mês, como no banco</div></div><ChevronRight size={18} /></button>
+      </div>
+      {open && <CardBills cardId={open.cardId} dueDate={open.dueDate} onClose={() => setOpen(null)} />}
+      {review === 'suspects' && <SuspectsSheet list={suspects} onClose={() => setReview(null)} />}
+      {review === 'prepaid' && <PrepaidSheet list={prepaid} onClose={() => setReview(null)} />}
+    </>
+  );
+}
+
+/** F2: lançamentos que parecem pagamento de fatura. Você decide: excluir (com cópia de segurança) ou manter. */
+function SuspectsSheet({ list, onClose }: { list: Transaction[]; onClose: () => void }) {
+  const data = useStore((s) => s.data);
+  const [busy, setBusy] = useState(false);
+  const where = (t: Transaction) => (t.cardId ? data.cards.find((c) => c.id === t.cardId)?.name ?? 'cartão' : data.accounts.find((a) => a.id === t.accountId)?.name ?? '—');
+  return (
+    <Sheet title="Parece pagamento de fatura" onClose={onClose}>
+      <div className="note">As compras do cartão já contam no mês da fatura. Um lançamento que representa o pagamento da fatura soma o mesmo dinheiro de novo. Nada muda sem você escolher.</div>
+      {list.map((t) => (
+        <div className="docitem" key={t.id} style={{ marginBottom: 8 }}>
+          <div className="t">{t.description}</div>
+          <div className="kv"><span>Valor</span><b className="num">{formatBRL(t.amountCents)}</b></div>
+          <div className="kv"><span>Data · onde</span><b>{formatDateBR(t.date)} · {where(t)}</b></div>
+          <div className="btnrow">
+            <button className="btn danger sm" disabled={busy} onClick={async () => { setBusy(true); await deleteWithScope(t, 'one', { backup: true }); setBusy(false); toast('Excluído (cópia de segurança guardada)'); }}>Excluir</button>
+            <button className="btn ghost sm" disabled={busy} onClick={async () => { await keepInvoicePayment(t.id); toast('Mantido'); }}>Manter</button>
+          </div>
+        </div>
+      ))}
+      {list.length === 0 && <div className="hint">Tudo revisado.</div>}
+    </Sheet>
+  );
+}
+
+/** F1: faturas que ainda não venceram mas estão como pagas. Desfazer (volta o saldo) ou manter. */
+function PrepaidSheet({ list, onClose }: { list: { cardId: string; dueDate: string; cents: number; count: number }[]; onClose: () => void }) {
+  const data = useStore((s) => s.data);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Sheet title="Faturas pagas antes do vencimento" onClose={onClose}>
+      <div className="note">Estas faturas ainda não venceram e estão marcadas como pagas, então o valor já saiu do saldo. Se foi um toque em Pagar por engano, desfaça. Nada muda sem você escolher.</div>
+      {list.map((b) => (
+        <div className="docitem" key={b.cardId + b.dueDate} style={{ marginBottom: 8 }}>
+          <div className="t">Fatura {data.cards.find((c) => c.id === b.cardId)?.name ?? ''}</div>
+          <div className="kv"><span>Vence</span><b>{formatDateBR(b.dueDate)}</b></div>
+          <div className="kv"><span>Marcado como pago</span><b className="num">{formatBRL(b.cents)} · {b.count} {b.count === 1 ? 'compra' : 'compras'}</b></div>
+          <div className="btnrow">
+            <button className="btn sm" disabled={busy} onClick={async () => { setBusy(true); const err = await undoInvoicePayment(b.cardId, b.dueDate); setBusy(false); toast(err ?? 'Pagamento desfeito (cópia de segurança guardada)', err ? 'err' : 'ok'); }}>Desfazer pagamento</button>
+            <button className="btn ghost sm" disabled={busy} onClick={async () => { await keepPrepaidBill(b.cardId, b.dueDate); toast('Mantida como paga'); }}>Está certo, manter</button>
+          </div>
+        </div>
+      ))}
+      {list.length === 0 && <div className="hint">Tudo revisado.</div>}
+    </Sheet>
+  );
+}
+
+/**
+ * F4: excluir com escolha. Parcela: só esta, esta e as próximas, todas. Recorrente: só este mês ou encerrar.
+ * Do banco: "Ignorar" (não volta na sincronização). Cópia de segurança antes de mexer em mais de um.
+ */
+function DeleteSheet({ t, onClose, onDone }: { t: Transaction; onClose: () => void; onDone: () => void }) {
+  const data = useStore((s) => s.data);
+  const scopes = deleteScopes(t, data);
+  const [scope, setScope] = useState<DeleteScope>(scopes[0]);
+  const [busy, setBusy] = useState(false);
+  const label: Record<DeleteScope, string> = { one: t.installment && t.installment.total > 1 ? 'Só esta parcela' : t.recurrenceId ? 'Só este mês' : 'Este lançamento', next: 'Esta e as próximas', all: 'Todas as parcelas', end: 'Encerrar daqui em diante' };
+  const plan = deletionPlan(t, scope, data, '');
+  const bank = plan.ignore.length > 0;
+  const run = async () => {
+    setBusy(true);
+    const n = await deleteWithScope(t, scope);
+    setBusy(false);
+    toast(bank ? `${n} ${n === 1 ? 'lançamento ignorado' : 'lançamentos ignorados'}` : `${n} ${n === 1 ? 'lançamento excluído' : 'lançamentos excluídos'}`);
+    onClose();
+    onDone();
+  };
+  return (
+    <Sheet title={bank ? 'Ignorar lançamento' : 'Excluir'} onClose={onClose}>
+      {scopes.length > 1 && (
+        <div className="choices" role="radiogroup" aria-label="O que excluir">
+          {scopes.map((s) => {
+            const p = deletionPlan(t, s, data, '');
+            return (
+              <button key={s} role="radio" aria-checked={scope === s} className={'choice' + (scope === s ? ' on' : '')} onClick={() => setScope(s)}>
+                <b>{label[s]}</b><span className="num">{p.count} {p.count === 1 ? 'lançamento' : 'lançamentos'} · {formatBRL(p.totalCents)}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {scopes.length === 1 && <div className="kv"><span>{t.description}</span><b className="num">{formatBRL(t.amountCents)}</b></div>}
+      {scope === 'end' && <div className="note">A recorrência para de criar lançamentos a partir deste mês. Os já pagos ficam no histórico.</div>}
+      {bank && <div className="note">Veio do banco: sai das suas contas e fica em Ajustes → Conexão bancária → Ignorados, para não voltar na sincronização. Dá para restaurar lá.</div>}
+      {plan.needsBackup && <div className="hint">Antes, o app guarda uma cópia de segurança (Ajustes → Cópias de segurança).</div>}
+      <div className="btnrow"><button className="btn ghost" onClick={onClose}>Cancelar</button><button className="btn danger" disabled={busy} onClick={() => void run()}>{bank ? 'Ignorar' : 'Excluir'}{plan.count > 1 ? ` ${plan.count}` : ''}</button></div>
+    </Sheet>
   );
 }

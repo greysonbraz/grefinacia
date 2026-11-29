@@ -1,6 +1,6 @@
 import { addMonthsYM, makeDate, monthOf } from '../lib/dates';
 import { cardInvoiceDue } from './ledger';
-import type { AppData, ISODate, Transaction } from '../lib/types';
+import type { AppData, Card, ISODate, Transaction } from '../lib/types';
 
 /**
  * Compras parceladas no cartão vindas do banco. O banco manda cada parcela como um lançamento separado, todos com
@@ -114,4 +114,19 @@ export function installmentPlans(data: AppData, today: ISODate): InstallmentPlan
     });
   }
   return out.sort((a, b) => b.leftCents - a.leftCents);
+}
+
+/**
+ * Vencimento de uma compra no cartão (F13/F14): pelo dia de fechamento, mas parcela de compra vinda do banco
+ * (todas as parcelas com a mesma data da compra) vai n−1 meses depois da primeira. Parcelas lançadas à mão já
+ * têm a data de cada mês e seguem a regra normal.
+ */
+export function dueForCardPurchase(card: Card, t: Transaction, data: AppData): ISODate {
+  const base = cardInvoiceDue(card, t.date).dueDate;
+  const p = parcelOf(t.description);
+  const n = t.installment?.number ?? p?.n;
+  if (!n || n <= 1) return base;
+  const sameGroup = (x: Transaction) => (t.installment ? x.installment?.groupId === t.installment.groupId : !!p && parcelOf(x.description)?.base === p.base);
+  const imported = t.installment?.groupId.startsWith('imp:') || data.transactions.some((x) => x.id !== t.id && x.cardId === t.cardId && x.date === t.date && sameGroup(x));
+  return imported ? makeDate(addMonthsYM(monthOf(base), n - 1), card.dueDay) : base;
 }

@@ -75,6 +75,11 @@ export interface Transaction {
   boletoLine?: string; // linha digitável (só dígitos), quando a conta é um boleto
   importId?: string; // importação de extrato que criou o lançamento (para desfazer)
   fitId?: string; // identificador do banco para o lançamento (evita importar duas vezes)
+  /**
+   * Como a compra no cartão foi marcada como paga (Etapa 1a): 'app' = botão Pagar; 'vencimento' = cartão ligado ao
+   * banco, considerado pago no vencimento; 'desfeito' = você desfez o pagamento (não é marcado de novo sozinho).
+   */
+  paidVia?: 'app' | 'vencimento' | 'desfeito';
   createdAt: number;
 }
 
@@ -402,6 +407,15 @@ export interface Challenge {
   createdAt: number;
 }
 
+/** Lançamento ou transferência do banco que você tirou do app; guardado para não voltar na sincronização. */
+export interface IgnoredBankItem {
+  fitId: string;
+  description: string;
+  amountCents: Cents;
+  date: ISODate;
+  at: string; // quando foi ignorado
+}
+
 export interface Settings {
   onboarded: boolean;
   theme: 'dark' | 'light' | 'system';
@@ -455,8 +469,12 @@ export interface Settings {
     /** Conta da Pluggy → onde os lançamentos entram no app. */
     links: Record<string, { kind: 'conta' | 'cartao' | 'ignorar'; id?: string }>;
     historyDays: number; // quanto histórico buscar na primeira vez
+    /** Lançamentos do banco que você ignorou: a sincronização não traz de volta (Etapa 1a). */
+    ignored?: IgnoredBankItem[];
+    /** Faturas de cartão ligado ao banco que vencem a partir desta data são consideradas pagas no vencimento. */
+    autoPaySince?: ISODate;
   };
-  analysis: { ignoredDuplicates: string[] };
+  analysis: { ignoredDuplicates: string[]; /** lançamentos que parecem pagamento de fatura e você decidiu manter */ keptInvoicePayments?: string[] };
   /** Desafios financeiros que você aceitou (progresso calculado dos seus lançamentos reais). */
   challenges: Challenge[];
   importRules: { pattern: string; categoryId: string }[]; // "descrição contém" → categoria, aprendido nas importações // pares "idA|idB" que o usuário disse não serem cobrança em dobro

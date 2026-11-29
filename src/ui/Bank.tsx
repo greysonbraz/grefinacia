@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { RefreshCw, Trash2 } from 'lucide-react';
-import { disconnectBank, linkBankAccount, loadBankAccounts, reimportBank, startAccountAtBankBalance, syncBank, toast, updateSettings, useStore } from '../state/store';
+import { disconnectBank, linkBankAccount, loadBankAccounts, reimportBank, restoreIgnored, startAccountAtBankBalance, syncBank, toast, updateSettings, useStore } from '../state/store';
 import { accountBalance } from '../domain/ledger';
 import { balanceGap, consentWarning } from '../domain/bankSync';
 import { formatBRL } from '../lib/money';
@@ -152,6 +152,8 @@ export function BankConnect({ onClose }: { onClose: () => void }) {
         </Field>
       </div>
 
+      <IgnoredList />
+
       <div className="section">4. Sincronizar</div>
       <div className="card">
         <button className="btn" disabled={!linked.length || !!busy} onClick={() => run('sync')}><RefreshCw size={16} style={busy === 'sync' ? { animation: 'spin 1s linear infinite' } : undefined} /> Sincronizar agora</button>
@@ -213,5 +215,26 @@ export function BankConnect({ onClose }: { onClose: () => void }) {
       )}
       <style>{'@keyframes spin{to{transform:rotate(360deg)}}'}</style>
     </Full>
+  );
+}
+
+/** Lançamentos e transferências do banco que você ignorou (Etapa 1a): não voltam na sincronização até restaurar. */
+function IgnoredList() {
+  const list = useStore((s) => s.settings.bank.ignored ?? []);
+  const [open, setOpen] = useState(false);
+  if (!list.length) return null;
+  return (
+    <div className="card">
+      <button className="kv" style={{ width: '100%', border: 0, background: 'none', color: 'inherit', textAlign: 'left' }} aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span><b>Ignorados</b><br /><span className="hint">{list.length} {list.length === 1 ? 'lançamento do banco não volta' : 'lançamentos do banco não voltam'} na sincronização</span></span>
+        <b>{open ? 'Fechar' : 'Ver'}</b>
+      </button>
+      {open && [...list].reverse().map((x) => (
+        <div className="kv" key={x.fitId}>
+          <span>{x.description}<br /><span className="hint">{formatDateBR(x.date)} · {formatBRL(x.amountCents)}</span></span>
+          <button className="btn ghost sm" onClick={async () => { await restoreIgnored(x.fitId); toast('Restaurado: volta na próxima sincronização (ou em Refazer a importação)'); }}>Restaurar</button>
+        </div>
+      ))}
+    </div>
   );
 }
