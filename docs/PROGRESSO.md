@@ -1,5 +1,17 @@
 # Grefinacia — progresso
 
+**Checkpoint de 29/11/2026.** `main` em `3e88953` (versão 1.28.0, PR nº 15; antes PR nº 14 com as etapas 12–19 e a Purple Edition). Auditoria consolidada em [AUDITORIA.md](AUDITORIA.md): diagnóstico F1–F12 e V1–V14 aprovado pelo dono; próxima etapa **1a (correções de dinheiro: faturas, pagamento de fatura, exclusões)**, só depois de apresentar o plano detalhado e receber autorização. Ordem aprovada: 1a → 1b → 1c → A → B → C → D → E → F → G → H, uma etapa por vez.
+
+**Etapa 1a concluída (29/11/2026, versão 1.29.0, branch `claude/etapa-1a-correcoes`, aguardando aprovação; não está no `main`):**
+- F1 faturas com situação (futura, aberta, fechada, vencida, paga) em `src/domain/bills.ts`; Pagar só em fechada/vencida, com confirmação (valor, conta, data), marca `paidVia: 'app'` e cópia de segurança; "Desfazer pagamento"; cartão ligado ao banco sem "Pagar": paga no vencimento a partir de `settings.bank.autoPaySince` (decisão do dono, opção a) e "Marcar como paga no vencimento" para as vencidas antes da regra; Movimentações mostra só a fatura em destaque + "Ver todas as faturas"; revisão de faturas futuras pagas por engano (desfazer ou manter).
+- F2 aviso ao lançar algo que parece pagamento de fatura (`looksLikeInvoicePayment`) e revisão dos existentes (excluir com cópia ou manter).
+- F4 exclusão com escolha (`src/domain/deletion.ts`): só esta / esta e as próximas / todas; recorrente: só este mês / encerrar daqui em diante; cópia de segurança antes de lote; lançamento e transferência do banco vão para "Ignorados" (`settings.bank.ignored`), que a importação pula; restaurar em Conexão bancária.
+- F13/F14 editar uma parcela ou mudar os dias do cartão mantém cada parcela na sua fatura (`dueForCardPurchase`).
+- Dados: só campos opcionais (`Transaction.paidVia`, `settings.bank.ignored`, `settings.bank.autoPaySince`, `settings.analysis.keptInvoicePayments`); IndexedDB v7 e formato do backup sem mudança. Nenhum registro existente muda sem confirmação, exceto o pagamento no vencimento aprovado (só faturas que vencem depois da instalação).
+- Testes: 372 (19 novos em `tests/etapa1a.test.ts`); navegação automática com cartão, parcelas, faturas, exclusão e aviso. Pendente: teste no aparelho.
+
+Histórico dos checkpoints anteriores abaixo.
+
 Checkpoint de **17/11/2026**. `main` em `87e85f2` (versão 1.8.0, todas as etapas 1 a 11b). Etapa 12 (conexão bancária pelo Meu Pluggy) no branch `claude/etapa-12-pluggy` (versão 1.10.0, 258 testes; inclui 12b).
 
 ## Concluído e no `main`

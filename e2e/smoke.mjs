@@ -16,7 +16,8 @@ const page = await ctx.newPage();
 const errors = [];
 let expectCspBlock = false; // durante o teste da CSP, o bloqueio aparece no console e é o resultado esperado
 // queda do canal ao vivo da Binance (rede externa) não é erro do app: a tela cai para a CoinGecko
-const externalNet = (t) => /WebSocket connection to 'wss:\/\/data-stream\.binance\.vision/.test(t);
+// limite de consultas de serviço público (ex.: CoinGecko, 429) também não é erro do app: a tela usa a última cotação
+const externalNet = (t) => /WebSocket connection to 'wss:\/\/data-stream\.binance\.vision/.test(t) || /status of 429 \(Too Many Requests\)/.test(t);
 page.on('console', (m) => m.type() === 'error' && !(expectCspBlock && /Content Security Policy/i.test(m.text())) && !externalNet(m.text()) && errors.push(m.text()));
 page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message));
 const ok = (c, msg) => { if (!c) { errors.push('ASSERT ' + msg); console.log('FALHOU:', msg); } else console.log('ok:', msg); };
@@ -274,6 +275,60 @@ try {
     await shot('11b-importar-pdf');
   }
   await page.getByRole('button', { name: 'Voltar', exact: true }).click();
+
+  // Etapa 1a: cartão, compra parcelada, fatura em destaque, sem Pagar antes de fechar, excluir "todas", aviso de pagamento de fatura
+  {
+    await tab('Início');
+    await page.getByRole('button', { name: 'Ajustes' }).click();
+    await page.getByRole('button', { name: '+ Adicionar cartão' }).click();
+    await page.fill('input[name=cartao]', 'Cartão Teste');
+    await page.fill('input[name=fechamento]', '30');
+    await page.fill('input[name=vencimento]', '7');
+    await page.locator('.sheet').getByRole('button', { name: 'Salvar' }).click();
+    await page.waitForTimeout(300);
+    await page.getByRole('dialog', { name: 'Ajustes' }).getByRole('button', { name: 'Voltar', exact: true }).click();
+    await tab('Movimentações');
+    await page.locator('.fab').click();
+    await page.getByLabel('Tipo').selectOption('parcelada');
+    await page.fill('input[name=valor]', '100,00');
+    await page.getByLabel('Descrição').fill('Geladeira');
+    await page.getByLabel('Forma de pagamento').selectOption('credito');
+    await page.getByLabel('Número de parcelas').fill('3');
+    await page.locator('.sheet').getByRole('button', { name: 'Salvar' }).click();
+    await page.waitForTimeout(400);
+    t = await text();
+    ok(t.includes('Fatura Cartão Teste') && t.includes('Ver todas as faturas') && t.includes('3 faturas'), 'faturas: só a próxima em destaque e "Ver todas" (3 faturas)');
+    await page.getByRole('button', { name: /Ver todas as faturas/ }).click();
+    await page.waitForTimeout(400);
+    t = await text();
+    ok(t.includes('Fechamento') && /Aberta|Futura/.test(t) && (await page.getByRole('button', { name: /^Pagar/ }).count()) === 0, 'faturas: aberta/futura sem botão Pagar');
+    await shot('03e-faturas');
+    await page.getByRole('dialog', { name: 'Faturas' }).getByRole('button', { name: 'Voltar', exact: true }).click();
+    await page.locator('.screen .group button.row', { hasText: 'Geladeira' }).first().click();
+    await page.getByRole('dialog', { name: 'Movimentação' }).getByRole('button', { name: 'Excluir', exact: true }).last().click();
+    await page.getByRole('radio', { name: /Todas as parcelas/ }).click();
+    ok(await page.getByText(/3 lançamentos · R\$\s300,00/).first().isVisible(), 'excluir: mostra quantos e quanto antes de confirmar');
+    await shot('03f-excluir');
+    await page.getByRole('button', { name: 'Excluir 3' }).click();
+    await page.waitForTimeout(400);
+    ok(!(await text()).includes('Geladeira'), 'excluir: "todas as parcelas" apaga as 3');
+    await page.locator('.fab').click();
+    await page.fill('input[name=valor]', '50,00');
+    await page.getByLabel('Descrição').fill('Total do cartão teste');
+    await page.locator('.sheet').getByRole('button', { name: 'Salvar' }).click();
+    await page.waitForTimeout(200);
+    ok((await text()).includes('Isso parece o pagamento da fatura'), 'aviso: pagamento de fatura lançado como gasto');
+    await page.getByRole('button', { name: 'Lançar mesmo assim' }).click();
+    await page.locator('.sheet').getByRole('button', { name: 'Salvar' }).click();
+    await page.waitForTimeout(400);
+    ok((await text()).includes('parece pagamento de fatura'), 'revisão: lançamento suspeito aparece em Movimentações');
+    await page.getByRole('button', { name: /parece pagamento de fatura/ }).click();
+    await page.locator('.sheet').getByRole('button', { name: 'Excluir', exact: true }).click();
+    await page.waitForTimeout(400);
+    ok((await text()).includes('Tudo revisado'), 'revisão: excluído com cópia de segurança');
+    await page.locator('.sheet').getByRole('button', { name: /Fechar/ }).first().click().catch(() => page.keyboard.press('Escape'));
+    await page.waitForTimeout(300);
+  }
 
   // relatórios
   await tab('Planejamento');

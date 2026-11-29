@@ -19,7 +19,7 @@ export interface PreviewRow {
   categoryId: string;
   categorySource: 'regra' | 'historico' | 'banco' | 'palavra' | 'padrao';
   /** Situação que pede atenção: já importado, parecido com um lançamento existente, pagamento de fatura, repetido no arquivo. */
-  flag?: 'importado' | 'possivel' | 'fatura' | 'repetido';
+  flag?: 'importado' | 'possivel' | 'fatura' | 'repetido' | 'ignorado';
   flagNote?: string;
   include: boolean;
 }
@@ -81,6 +81,7 @@ export function buildPreview(st: Statement, target: Target, data: AppData, setti
   const sameTarget = (t: Transaction) => (target.kind === 'conta' ? t.accountId === target.accountId && !t.cardId : t.cardId === target.cardId);
   const seenFit = new Set<string>();
   const seenRow = new Set<string>();
+  const ignored = new Set((settings.bank?.ignored ?? []).map((x) => x.fitId));
   return st.rows.map((row, i) => {
     const amount = invertSigns ? -row.amount : row.amount;
     const type: 'income' | 'expense' = amount >= 0 ? 'income' : 'expense';
@@ -89,7 +90,10 @@ export function buildPreview(st: Statement, target: Target, data: AppData, setti
     const pr: PreviewRow = { key: String(i), row, type, amountCents, categoryId: sug.categoryId, categorySource: sug.source, include: true };
     const n = normDesc(row.description);
     const rowKey = `${row.date}|${amount}|${n}|${row.fitId ?? ''}`;
-    if (row.fitId && data.transactions.some((t) => t.fitId === row.fitId && sameTarget(t))) {
+    if (row.fitId && ignored.has(row.fitId)) {
+      pr.flag = 'ignorado';
+      pr.flagNote = 'Você ignorou este lançamento (Conexão bancária → Ignorados para restaurar)';
+    } else if (row.fitId && data.transactions.some((t) => t.fitId === row.fitId && sameTarget(t))) {
       pr.flag = 'importado';
       pr.flagNote = 'Já importado antes';
     } else if ((row.fitId && seenFit.has(row.fitId)) || seenRow.has(rowKey)) {
@@ -202,4 +206,19 @@ export function rowsBeforeAccountStart(rows: PreviewRow[], target: Target, data:
   if (target.kind !== 'conta') return 0;
   const acc = data.accounts.find((a) => a.id === target.accountId);
   return acc ? rows.filter((r) => r.include && r.row.date < acc.initialDate).length : 0;
+}
+
+/**
+ * Lançamento que parece pagamento de fatura (F2): "pagamento de fatura", "fatura do cartão", "total do cartão"...
+ * Como as compras do cartão já contam no mês da fatura, lançar o pagamento como gasto conta duas vezes.
+ */
+export function looksLikeInvoicePayment(description: string): boolean {
+  const d = plain(description);
+  return INVOICE_PAYMENT.test(d) || /\b(total|valor) (do|da) (cartao|fatura)\b/.test(d) || /\bfatura (do |da )?(cartao|inter|nubank|itau|bradesco|santander|c6|caixa|bb)\b/.test(d);
+}
+
+/** Gastos lançados à mão que parecem pagamento de fatura e você ainda não decidiu manter. */
+export function invoicePaymentSuspects(data: AppData, kept: string[] = []): Transaction[] {
+  const k = new Set(kept);
+  return data.transactions.filter((t) => t.type === 'expense' && t.source !== 'import' && !k.has(t.id) && looksLikeInvoicePayment(t.description));
 }
