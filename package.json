@@ -1,7 +1,7 @@
 {
   "name": "grefinacia",
   "private": true,
-  "version": "1.27.2",
+  "version": "1.28.0",
   "type": "module",
   "description": "Controle financeiro pessoal e investimentos (B3) para Android",
   "scripts": {
@@ -49,6 +49,7 @@
     "idb": "^8.0.4",
     "jspdf": "^4.2.1",
     "lucide-react": "^1.72.0",
+    "pdfjs-dist": "6.4.299",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   }
