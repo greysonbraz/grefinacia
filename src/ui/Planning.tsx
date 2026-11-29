@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { LoanCompare } from './Xray';
+import { SalaryBankCard } from './SalaryBank';
 import { Plus, TriangleAlert, FileText, Sheet as SheetIco } from 'lucide-react';
 import { defaultAccountId, deleteGoal, moveGoal, remove, saveSalary, saveTransaction, toast, updateSettings, upsert, useStore } from '../state/store';
 import type { Challenge, Debt, DebtKind, Goal } from '../lib/types';
@@ -47,6 +48,8 @@ function Salario() {
   const [day, setDay] = useState(String(sal.payDay));
   const [save, setSave] = useState(sal.savePct);
   const [invest, setInvest] = useState(sal.investPct);
+  // o valor e o dia podem mudar fora deste formulário (salário pelo banco, reajuste aceito)
+  useEffect(() => { setAmount(sal.amountCents ? centsToInput(sal.amountCents) : ''); setDay(String(sal.payDay)); }, [sal.amountCents, sal.payDay]);
   const dirty = (parseMoney(amount) ?? 0) !== sal.amountCents || Number(day) !== sal.payDay || save !== sal.savePct || invest !== sal.investPct;
   const preview = { ...settings, salary: { ...sal, amountCents: parseMoney(amount) ?? 0, savePct: save, investPct: invest } };
   const v = useMemo(() => spendableView(data, preview, monthOf(today), today), [data, amount, save, invest, today]);
@@ -73,6 +76,7 @@ function Salario() {
         <div className="hint">Livre para gastar: {100 - save - invest}%</div>
         {dirty && <div className="btnrow"><button className="btn" onClick={async () => { const d = Math.min(Math.max(Number(day) || 1, 1), 31); await saveSalary(parseMoney(amount) ?? 0, d, save, invest, sal.accountId ?? defaultAccountId()); toast('Plano salarial salvo'); }}>Salvar plano</button></div>}
       </div>
+      <SalaryBankCard />
 
       {p.risk === 'deficit' && <div className="alert bad"><TriangleAlert size={20} /><div><div className="t">Risco de faltar dinheiro</div><div className="s">As despesas fixas ({formatBRL(p.fixedCents)}) passam da receita em {formatBRL(p.deficitCents)}. Não há valor para guardar ou investir neste mês: reduza compromissos ou renegocie parcelas.</div></div></div>}
       {p.risk === 'apertado' && <div className="alert warn"><TriangleAlert size={20} /><div><div className="t">Mês apertado</div><div className="s">Sobra pouco dinheiro livre. Uma divisão mais conservadora seria guardar {Math.min(save, 10)}% e investir {Math.min(invest, 5)}% até as despesas fixas baixarem.</div></div></div>}

@@ -416,6 +416,31 @@ export interface IgnoredBankItem {
   at: string; // quando foi ignorado
 }
 
+/** De onde vem o salário no banco: o pagador (identificação) e a conta. */
+export interface SalaryBankSource {
+  key: string; // identificação do pagador (descrição sem "Pix recebido", números etc.)
+  label: string; // como aparece no extrato
+  accountId?: string;
+  confirmedAt: string;
+}
+
+/**
+ * Associação de um crédito do banco com a previsão do salário de um mês. O crédito nunca é alterado: a previsão
+ * daquele mês sai (e o mês é pulado na recorrência). Desfazer devolve a previsão; o crédito continua como estava.
+ */
+export interface SalaryLink {
+  month: string; // AAAA-MM do salário
+  txId: string; // lançamento do banco (não é alterado)
+  amountCents: Cents;
+  date: ISODate;
+  forecastCents: Cents; // valor da previsão que saiu
+  how: 'auto' | 'voce';
+  at: string;
+  undoneAt?: string;
+  /** A previsão como estava antes de sair (para desfazer devolvendo exatamente a mesma). */
+  restore?: { id: string; status: 'pending' | 'paid'; date: ISODate; paidDate?: ISODate; accountId?: string; amountCents: Cents };
+}
+
 export interface Settings {
   onboarded: boolean;
   theme: 'dark' | 'light' | 'system';
@@ -440,6 +465,18 @@ export interface Settings {
     accountId?: string;
     savePct: number;
     investPct: number;
+    /** Salário que chega pelo banco, confirmado por você (Etapa 1b.1). Sem isso o app só sugere, nunca associa. */
+    bank?: SalaryBankSource;
+    /** Pagadores que você disse que não são salário (o app não sugere de novo). */
+    dismissedKeys?: string[];
+    /** Histórico das associações entre crédito do banco e previsão do salário (com desfazer). */
+    links?: SalaryLink[];
+    /** Créditos que você disse que não são o salário (não são associados sozinhos). */
+    notSalaryTxIds?: string[];
+    /** Meses em que você confirmou que os dois créditos estão certos (não pergunta de novo). */
+    keepBothMonths?: string[];
+    /** Reajuste sugerido que você recusou (valor em centavos). */
+    ignoredRaiseCents?: Cents;
   };
   budgets: Record<string, Cents>; // categoryId -> limite mensal
   notifications: NotificationPrefs;

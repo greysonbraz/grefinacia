@@ -17,8 +17,9 @@ const errors = [];
 let expectCspBlock = false; // durante o teste da CSP, o bloqueio aparece no console e é o resultado esperado
 // queda do canal ao vivo da Binance (rede externa) não é erro do app: a tela cai para a CoinGecko
 // limite de consultas de serviço público (ex.: CoinGecko, 429) também não é erro do app: a tela usa a última cotação
-const externalNet = (t) => /WebSocket connection to 'wss:\/\/data-stream\.binance\.vision/.test(t) || /status of 429 \(Too Many Requests\)/.test(t);
-page.on('console', (m) => m.type() === 'error' && !(expectCspBlock && /Content Security Policy/i.test(m.text())) && !externalNet(m.text()) && errors.push(m.text()));
+// a CoinGecko, quando limita, responde sem cabeçalho CORS: o navegador mostra "blocked by CORS policy" + "ERR_FAILED"
+const externalNet = (t, url = '') => /WebSocket connection to 'wss:\/\/data-stream\.binance\.vision/.test(t) || /status of 429 \(Too Many Requests\)/.test(t) || /^Access to fetch at 'https:\/\/api\.coingecko\.com\/.*blocked by CORS policy/.test(t) || (/net::ERR_FAILED/.test(t) && /^https:\/\/api\.coingecko\.com\//.test(url));
+page.on('console', (m) => m.type() === 'error' && !(expectCspBlock && /Content Security Policy/i.test(m.text())) && !externalNet(m.text(), m.location()?.url) && errors.push(m.text()));
 page.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message));
 const ok = (c, msg) => { if (!c) { errors.push('ASSERT ' + msg); console.log('FALHOU:', msg); } else console.log('ok:', msg); };
 const shot = (n) => page.screenshot({ path: `shots/${n}.png` });
@@ -275,6 +276,48 @@ try {
     await shot('11b-importar-pdf');
   }
   await page.getByRole('button', { name: 'Voltar', exact: true }).click();
+
+  // Etapa 1b.1: salário pelo banco — sugere, só associa depois de você confirmar, mostra o histórico e desfaz
+  {
+    const pad = (x) => String(x).padStart(2, '0');
+    // a data vem do navegador (fuso de São Paulo, o mesmo do app), não do Node
+    const [yy, mm] = await page.evaluate(() => [new Date().getFullYear(), new Date().getMonth()]);
+    const now = new Date(yy, mm, 1);
+    const prev = new Date(yy, mm - 1, 1);
+    const br = (d) => `01/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+    const csvSal = `Data;Histórico;Descrição;Valor\n${br(prev)};Pix recebido;ACME LTDA 12.345.678/0001-90;3.900,00\n${br(now)};Pix recebido;ACME LTDA 12.345.678/0001-90;3.900,00\n`;
+    await tab('Movimentações');
+    await page.getByRole('button', { name: 'Importar extrato' }).click();
+    await page.waitForTimeout(400);
+    await page.locator('input[type=file]').setInputFiles({ name: 'salario.csv', mimeType: 'text/csv', buffer: Buffer.from(csvSal, 'utf8') });
+    await page.waitForTimeout(400);
+    await page.getByRole('button', { name: /^Importar \d+ lançamentos?$/ }).click();
+    await page.waitForTimeout(500);
+    await page.getByRole('button', { name: 'Voltar', exact: true }).click();
+    await tab('Início');
+    await page.waitForTimeout(300);
+    t = await text();
+    ok(t.includes('Este crédito é o seu salário?') && !t.includes('Salário pelo banco'), 'salário: sugere o crédito e não classifica sozinho');
+    await page.getByText('Este crédito é o seu salário?').click();
+    await page.waitForTimeout(200);
+    t = await text();
+    ok(t.includes('Visto em') && t.includes('2 meses') && t.includes('Não é salário'), 'salário: mostra a identificação para confirmar');
+    await shot('12-salario-confirmar');
+    await page.locator('.sheet').getByRole('button', { name: 'Sim, é meu salário' }).click();
+    await page.waitForTimeout(600);
+    ok(!(await text()).includes('Este crédito é o seu salário?'), 'salário: depois de confirmar, a sugestão some');
+    await tab('Planejamento');
+    await seg('Salário');
+    await page.waitForTimeout(300);
+    t = await text();
+    ok(t.includes('Salário pelo banco') && t.includes('Associações') && t.includes('automática') && t.includes('Desfazer'), 'salário: histórico da associação com Desfazer');
+    await shot('13-salario-banco');
+    await page.locator('.card', { hasText: 'Salário pelo banco' }).getByRole('button', { name: 'Desfazer' }).click();
+    await page.locator('.sheet').getByRole('button', { name: 'Desfazer' }).click();
+    await page.waitForTimeout(500);
+    t = await text();
+    ok(t.includes('desfeita') && t.includes('Associar de novo'), 'salário: desfazer devolve a previsão e permite associar de novo');
+  }
 
   // Etapa 1a: cartão, compra parcelada, fatura em destaque, sem Pagar antes de fechar, excluir "todas", aviso de pagamento de fatura
   {

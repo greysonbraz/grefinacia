@@ -452,3 +452,7 @@ div.bigamount { font-size: 32px; font-weight: 700; letter-spacing: -0.02em; line
 .choice span { font-size: 13px; color: var(--muted); }
 .choice.on { border-color: var(--accent); background: var(--accent-soft); }
 .billactions { margin: 10px 0 4px; } .billactions .hint { margin-bottom: 6px; }
+
+/* linha tocável com o mesmo visual de .kv (Etapa 1b.1: escolher qual crédito é o salário) */
+button.rowbtn { background: none; border: 0; border-bottom: 1px solid var(--line); color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 0; }
+button.rowbtn:active { background: var(--surface2); }

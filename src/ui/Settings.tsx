@@ -306,7 +306,7 @@ export function TransferForm({ onClose }: { onClose: () => void }) {
   );
 }
 
-const COPY_REASON: Record<SafetyReason, string> = { atualizacao: 'Antes de atualizar o app', restauracao: 'Antes de restaurar', importacao: 'Antes de importar', sincronizacao: 'Antes da primeira sincronização', exclusao: 'Antes de excluir ou ignorar em lote', fatura: 'Antes de pagar ou desfazer fatura' };
+const COPY_REASON: Record<SafetyReason, string> = { atualizacao: 'Antes de atualizar o app', restauracao: 'Antes de restaurar', importacao: 'Antes de importar', sincronizacao: 'Antes da primeira sincronização', exclusao: 'Antes de excluir ou ignorar em lote', fatura: 'Antes de pagar ou desfazer fatura', salario: 'Antes de associar ou desfazer salário' };
 
 /** Cópias que o app guarda sozinho antes de substituir os dados; permitem desfazer uma restauração. */
 function SafetyCopies() {

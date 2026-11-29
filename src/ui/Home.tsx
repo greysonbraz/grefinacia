@@ -15,6 +15,7 @@ import { Money, Seg } from './kit';
 import { Health, Hero, InvestSummary, MarketStrip, MonthPulse, Shortcuts, Subscriptions, Upcoming } from './home/Blocks';
 import { NextMonthCard, SpendingCard } from './home/Month';
 import { Analyses } from './home/Analyses';
+import { SalaryAlerts } from './SalaryBank';
 
 const greeting = (h: number) => (h < 5 ? 'Boa noite' : h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite');
 
@@ -65,10 +66,11 @@ export function Home({ nav }: { nav: Nav }) {
           <Hero o={o} />
           <MarketStrip />
 
+          <SalaryAlerts />
           {o.salaryPending && (
             <button className="alert good" onClick={async () => { await markPaid(o.salaryPending!); toast('Salário registrado como recebido'); }}>
               <Banknote size={20} />
-              <div><div className="t">Seu salário já caiu?</div><div className="s">{formatBRL(o.salaryPending.amountCents)} previsto para {formatDayMonth(o.salaryPending.date)}. Toque para confirmar o recebimento.</div></div>
+              <div><div className="t">Seu salário já caiu?</div><div className="s">{formatBRL(o.salaryPending.amountCents)} previsto para {formatDayMonth(o.salaryPending.date)}. {settings.salary.bank ? 'Ainda não veio pelo banco. Se já caiu, toque para confirmar.' : 'Toque para confirmar o recebimento.'}</div></div>
             </button>
           )}
           {o.toConfirmDividends.length > 0 && (

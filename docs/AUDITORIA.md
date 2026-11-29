@@ -6,6 +6,13 @@ Base: auditoria visual de 28/11, vídeo de uso de 29/11 (2 min, 83 quadros anali
 
 **Decisões do dono (29/11/2026):** diagnóstico F1–F12 e V1–V14 aprovado; ordem de execução 1a → 1b → 1c → A → B → C → D → E → F → G → H, com autorização antes de cada etapa; barra inferior com nomes curtos (Início · Extrato · AI · Investir · Planejar); identidade roxa e escura mantida; versão 1.28.0 integrada no `main` (PR nº 15).
 
+**Decisões do dono para a etapa 1b (29/11/2026):**
+- *F3 salário:* troca automática da previsão pelo salário do banco só depois da sua confirmação inicial; nunca classificar crédito como salário sem confirmação; reconhecer por origem, identificação, recorrência, data (±7 dias) e valor aproximado (±25%); nunca contar duas vezes; dúvida ou dois créditos parecidos → perguntar; nunca apagar nem alterar o lançamento do banco; permitir corrigir valor e dia; histórico das associações; desfazer restaurando a previsão sem duplicar receita.
+- *F7 assinaturas:* separar "Assinaturas" de "Contas que se repetem"; classificação manual persistente e com prioridade; Pix recorrente nunca classificado sozinho.
+- *F8 recargas:* recarga vira gasto na categoria nova "Telefonia e recargas" (dentro de Contas); regra aprendida reversível e com contexto, sem valer para toda transferência à operadora.
+- *F9 avisos:* um aviso por assunto, por prioridade, contexto e relevância; a AI complementa sem repetir.
+- Geral: não alterar cálculo financeiro sem teste específico; não duplicar registros do banco; manter compatibilidade com backups antigos; não subir a versão do banco sem necessidade comprovada; apresentar o resultado de cada parte antes de avançar.
+
 ## Regras para todas as etapas
 - Não reconstruir o app; não remover funcionalidades; não adicionar bibliotecas sem necessidade.
 - Não alterar cálculos financeiros nas etapas visuais (A–H).
@@ -28,7 +35,7 @@ Base: auditoria visual de 28/11, vídeo de uso de 29/11 (2 min, 83 quadros anali
 |---|---|---|---|---|---|---|---|
 | F1 | "Pagar" em faturas futuras | confirmado | vídeo: "Pagar" de dez/2026 a set/2027 | `openInvoices` lista todas as faturas pendentes; `payInvoice` marca a fatura inteira paga hoje e tira da conta, sem trava | um toque tira dinheiro antes da hora | estados: futura (sem botão), fechada/disponível (Pagar), vencida (Pagar em destaque), paga; cartão ligado ao banco é pago no vencimento automaticamente; "Desfazer pagamento" | baixo; verificar se há fatura futura já paga por engano e só corrigir com confirmação |
 | F2 | Pagamento de fatura contado como gasto | mecanismo confirmado | lançamento manual "Total do cartão inter" (R$ 1.894,43, 04/12) somado à fatura de janeiro | gasto à mão no crédito vai para a próxima fatura; como era o pagamento, conta em dobro. Pagamentos vindos do extrato já ficam de fora quando o cartão está sincronizado (`autoSelect`) | fatura e mês inflados | avisar ao lançar algo como pagamento de fatura e oferecer registrar como pagamento; para o existente, "Converter em pagamento de fatura" com confirmação | baixo |
-| F3 | Salário fora da previsão | confirmado | Planejamento com salário 0,00; previsão −R$ 3.118 / −6.233 / −9.131; salário de R$ 3.910,06 entrou pelo banco em 03/11 | a previsão usa só salário cadastrado/recorrências | previsão e alertas pessimistas | identificar o salário vindo do banco e pedir confirmação ("Usar como meu salário"); aviso enquanto não houver salário | médio: ligar o salário do banco ao recorrente para não contar duas vezes |
+| F3 | Salário fora da previsão | confirmado — **corrigido na parte 1b.1 (1.29.1), aguardando aprovação** | Planejamento com salário 0,00; previsão −R$ 3.118 / −6.233 / −9.131; salário de R$ 3.910,06 entrou pelo banco em 03/11 | a previsão usa só salário cadastrado/recorrências | previsão e alertas pessimistas | identificar o salário vindo do banco e pedir confirmação ("Usar como meu salário"); aviso enquanto não houver salário | médio: ligar o salário do banco ao recorrente para não contar duas vezes |
 | F4 | Excluir parcelas/recorrentes apaga só um | confirmado | relato do dono (parcela 10/60) | detalhe exclui um; "esta e as próximas" só na edição e some na última; não há "todas"; sem cópia antes do lote | apagar um a um; erro em lote sem volta | "Só esta / Esta e as próximas / Todas" + encerrar recorrência; cópia de segurança | a verificar: lançamento do banco apagado pode voltar na sincronização → usar "ignorar" |
 
 ### Prioridade 1 — funcionamento
@@ -65,8 +72,8 @@ Base: auditoria visual de 28/11, vídeo de uso de 29/11 (2 min, 83 quadros anali
 | Etapa | Escopo |
 |---|---|
 | 0 | Merge 1.28.0 no `main` — **feito em 29/11 (PR nº 15, `3e88953`)** |
-| 1a | Correções de dinheiro: F1, F2, F4 (+ F13 e F14, encontrados ao preparar a etapa: editar parcela ou mudar os dias do cartão devolvia a parcela à primeira fatura) — **concluída em 29/11 na branch `claude/etapa-1a-correcoes` (1.29.0), aguardando aprovação** |
-| 1b | Previsão e classificação: F3, F7, F8, F9 |
+| 1a | Correções de dinheiro: F1, F2, F4 (+ F13 e F14, encontrados ao preparar a etapa: editar parcela ou mudar os dias do cartão devolvia a parcela à primeira fatura) — **integrada em 29/11 (PR nº 16, `a62c36d`, 1.29.0)** |
+| 1b | Previsão e classificação, em partes: 1b.1 F3 salário — **concluída em 29/11 na branch `claude/etapa-1b-previsao` (1.29.1), aguardando aprovação**; 1b.2 F7; 1b.3 F8; 1b.4 F9 |
 | 1c | Dividendos e banco: F5, F6, F10 |
 | A | Base visual: V1, V2, V3, V4, V9, V10 |
 | B | Navegação: barra curta, Investir 3 abas, Planejar 5 (V5, V12) |

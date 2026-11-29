@@ -5,7 +5,7 @@ import { cardInvoiceDue, effectiveDue, isCredit, monthSummary, overdueBills } fr
 import { dividendRows } from './dividends';
 import { computeOverview } from './overview';
 import { goalProgress } from './goals';
-import { spendableView } from './salary';
+import { linkedMonths, spendableView } from './salary';
 
 export type Channel = 'contas' | 'salario' | 'dividendos' | 'alertas' | 'metas';
 
@@ -57,7 +57,8 @@ export function planNotifications(data: AppData, settings: Settings, now: Date, 
   if (prefs.types.salary && settings.salary.amountCents > 0) {
     for (const ym of [monthOf(today), addMonthsYM(monthOf(today), 1)]) {
       const pay = makeDate(ym, settings.salary.payDay);
-      const received = data.transactions.some((t) => t.source === 'salary' && t.recurrenceMonth === ym && t.status === 'paid');
+      // recebido: confirmado por você ou associado ao crédito do banco (Etapa 1b.1)
+      const received = data.transactions.some((t) => t.source === 'salary' && t.recurrenceMonth === ym && t.status === 'paid') || linkedMonths(settings).includes(ym);
       if (received || pay > horizon) continue;
       const pv = spendableView(data, settings, ym, pay).plan;
       const body = pv.risk === 'deficit'

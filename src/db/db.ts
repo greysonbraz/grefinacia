@@ -20,7 +20,7 @@ const SAFETY = 'safety';
 /** Quantas cópias automáticas ficam guardadas; a mais antiga sai quando entra uma nova. */
 export const MAX_SAFETY_COPIES = 3;
 
-export type SafetyReason = 'atualizacao' | 'restauracao' | 'importacao' | 'sincronizacao' | 'exclusao' | 'fatura';
+export type SafetyReason = 'atualizacao' | 'restauracao' | 'importacao' | 'sincronizacao' | 'exclusao' | 'fatura' | 'salario';
 
 /** Retrato completo dos dados, guardado no próprio aparelho antes de uma operação que substitui ou transforma tudo. */
 export interface SafetyCopy {
@@ -65,7 +65,16 @@ export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
     ...DEFAULT_SETTINGS,
     ...s,
     security: { ...DEFAULT_SETTINGS.security, ...s.security },
-    salary: { ...DEFAULT_SETTINGS.salary, ...s.salary },
+    salary: {
+      ...DEFAULT_SETTINGS.salary,
+      ...s.salary,
+      bank: s.salary?.bank && typeof s.salary.bank.key === 'string' && s.salary.bank.key ? s.salary.bank : undefined,
+      dismissedKeys: Array.isArray(s.salary?.dismissedKeys) ? s.salary.dismissedKeys.filter((x) => typeof x === 'string').slice(-100) : [],
+      links: Array.isArray(s.salary?.links) ? s.salary.links.filter((l) => l && typeof l.month === 'string' && typeof l.txId === 'string' && Number.isFinite(l.amountCents) && Number.isFinite(l.forecastCents)).slice(-240) : [],
+      notSalaryTxIds: Array.isArray(s.salary?.notSalaryTxIds) ? s.salary.notSalaryTxIds.filter((x) => typeof x === 'string').slice(-500) : [],
+      keepBothMonths: Array.isArray(s.salary?.keepBothMonths) ? s.salary.keepBothMonths.filter((x) => typeof x === 'string').slice(-120) : [],
+      ignoredRaiseCents: Number.isFinite(s.salary?.ignoredRaiseCents) && (s.salary?.ignoredRaiseCents ?? 0) > 0 ? s.salary!.ignoredRaiseCents : undefined,
+    },
     notifications: { ...DEFAULT_SETTINGS.notifications, ...s.notifications, types: { ...DEFAULT_SETTINGS.notifications.types, ...s.notifications?.types } },
     api: { ...DEFAULT_SETTINGS.api, ...s.api },
     ai: { ...DEFAULT_SETTINGS.ai, ...s.ai },
