@@ -1,5 +1,9 @@
 # Grefinacia — progresso
 
+**Checkpoint de 29/11/2026.** `main` em `3e88953` (versão 1.28.0, PR nº 15; antes PR nº 14 com as etapas 12–19 e a Purple Edition). Auditoria consolidada em [AUDITORIA.md](AUDITORIA.md): diagnóstico F1–F12 e V1–V14 aprovado pelo dono; próxima etapa **1a (correções de dinheiro: faturas, pagamento de fatura, exclusões)**, só depois de apresentar o plano detalhado e receber autorização. Ordem aprovada: 1a → 1b → 1c → A → B → C → D → E → F → G → H, uma etapa por vez.
+
+Histórico dos checkpoints anteriores abaixo.
+
 Checkpoint de **17/11/2026**. `main` em `87e85f2` (versão 1.8.0, todas as etapas 1 a 11b). Etapa 12 (conexão bancária pelo Meu Pluggy) no branch `claude/etapa-12-pluggy` (versão 1.10.0, 258 testes; inclui 12b).
 
 ## Concluído e no `main`
