@@ -91,11 +91,59 @@ export function spendableView(data: AppData, settings: Settings, ym: YearMonth, 
 
 export const SALARY_DAY_WINDOW = 7;
 export const SALARY_TOLERANCE = 0.25;
-const NOISE = new Set(['pix', 'recebido', 'recebida', 'ted', 'doc', 'credito', 'cred', 'transferencia', 'transf', 'salario', 'salarios', 'pagamento', 'pagto', 'pgto', 'folha', 'de', 'do', 'da', 'dos', 'das', 'em', 'conta', 'sal', 'proventos', 'remuneracao']);
+/** Valor mínimo só para a SUGESTÃO automática (evita sugerir Pix de amigos); à mão dá para escolher qualquer crédito. */
+export const SALARY_SUGGEST_MIN_CENTS = 30000;
 
-/** Identificação do pagador: a descrição sem "Pix recebido", "Salário", números e pontuação (as 3 primeiras palavras). */
+// Palavras que os bancos põem em volta do nome do pagador (não identificam quem pagou).
+const NOISE = new Set([
+  'pix', 'recebido', 'recebida', 'receb', 'rec', 'recebimento', 'ted', 'doc', 'tef', 'credito', 'cred', 'creditado', 'deposito', 'dep',
+  'transferencia', 'transf', 'trf', 'salario', 'salarios', 'sal', 'pagamento', 'pagto', 'pgto', 'pag', 'folha', 'proventos', 'remuneracao',
+  'liquido', 'liq', 'mensal', 'ref', 'referente', 'competencia', 'comp', 'de', 'do', 'da', 'dos', 'das', 'em', 'para', 'no', 'na', 'conta',
+  'corrente', 'cc', 'cp', 'instantaneo', 'internet', 'banking', 'outra', 'outras', 'instituicao', 'inst', 'filial', 'matriz', 'via', 'app',
+  'jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez', 'janeiro', 'fevereiro', 'marco', 'abril', 'maio',
+  'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro',
+]);
+// Sufixos de empresa: fazem parte do nome, mas sozinhos não aproximam dois pagadores diferentes.
+const SUFFIX = new Set(['ltda', 'sa', 'me', 'mei', 'epp', 'eireli', 'cia', 'ss', 'slu', 'inc', 'llc']);
+
+const plain = (s: string) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+const words = (description: string) => [...new Set(plain(description).replace(/[^a-z\s]/g, ' ').split(/\s+/).filter((w) => w.length > 1 && !NOISE.has(w)))];
+
+/**
+ * Identificação do pagador: as palavras do nome, sem "Pix recebido", "Salário", meses, números e pontuação, em
+ * ordem alfabética (até 5). Descrição sem nome nenhum ("CRED SALARIO") vira uma identificação fraca, só da frase.
+ */
 export function salaryKey(description: string): string {
-  return description.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z\s]/g, ' ').split(/\s+/).filter((w) => w.length > 1 && !NOISE.has(w)).slice(0, 3).join(' ');
+  const w = words(description).sort().slice(0, 5);
+  if (w.length) return w.join(' ');
+  const phrase = plain(description).replace(/[^a-z\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  return phrase ? 'frase:' + phrase : '';
+}
+
+/** CPF ou CNPJ escrito na descrição (11 ou 14 dígitos seguidos, sem pontuação). */
+export function payerDoc(description: string): string | undefined {
+  const runs = description.replace(/(\d)[.\/-](?=\d)/g, '$1').match(/\d+/g) ?? [];
+  return runs.find((r) => r.length === 11 || r.length === 14);
+}
+
+/** Identificação fraca: só uma palavra, ou só a frase do banco, e sem CPF/CNPJ. Nunca associa sozinha. */
+export const weakPayer = (src: { key: string; doc?: string }) => !src.doc && (src.key.startsWith('frase:') || src.key.split(' ').length < 2);
+
+/**
+ * Quão parecido o crédito é com o pagador confirmado:
+ * - "mesmo": as mesmas palavras do nome e nenhum CPF/CNPJ diferente;
+ * - "parecido": divide alguma palavra do nome (ex.: "ACME COMERCIO" × "ACME") ou tem o mesmo nome com outro CNPJ;
+ * - "outro": nada em comum.
+ */
+export function payerMatch(src: { key: string; doc?: string }, description: string): 'mesmo' | 'parecido' | 'outro' {
+  const key = salaryKey(description);
+  if (!key) return 'outro';
+  const doc = payerDoc(description);
+  const docConflict = !!src.doc && !!doc && src.doc !== doc;
+  if (key === src.key) return docConflict ? 'parecido' : 'mesmo';
+  if (key.startsWith('frase:') || src.key.startsWith('frase:')) return 'outro';
+  const a = new Set(src.key.split(' ').filter((w) => w.length >= 3 && !SUFFIX.has(w)));
+  return key.split(' ').some((w) => a.has(w)) ? 'parecido' : 'outro';
 }
 
 const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.floor((s.length - 1) / 2)] : 0; };
@@ -110,6 +158,25 @@ export interface SalaryCandidate {
   months: number; // em quantos meses apareceu
   bankSaysSalary: boolean; // o banco classificou como salário
   txIds: string[];
+  doc?: string; // CPF/CNPJ da descrição, quando houver
+}
+
+/** Monta a confirmação a partir de um crédito escolhido por você (qualquer valor, mesmo com um mês só). */
+export function candidateFromTx(data: AppData, tx: Transaction): SalaryCandidate {
+  const key = salaryKey(tx.description);
+  const same = data.transactions.filter((t) => isBankIncome(t) && salaryKey(t.description) === key && t.accountId === tx.accountId);
+  return {
+    key, label: tx.description.slice(0, 60), accountId: tx.accountId, amountCents: tx.amountCents, payDay: Number(tx.date.slice(8, 10)),
+    months: new Set(same.map((t) => monthOf(t.date))).size || 1, bankSaysSalary: tx.categoryId === 'salario' || tx.kind === 'salario',
+    txIds: same.map((t) => t.id), doc: payerDoc(tx.description),
+  };
+}
+
+/** Créditos do banco dos últimos 120 dias, para você escolher o salário à mão (sem valor mínimo). */
+export function bankCreditsForPick(data: AppData, settings: Settings, today: ISODate): Transaction[] {
+  const linked = new Set((settings.salary.links ?? []).filter((l) => !l.undoneAt).map((l) => l.txId));
+  const since = addDays(today, -120);
+  return data.transactions.filter((t) => isBankIncome(t) && t.date >= since && t.date <= today && !linked.has(t.id)).sort((a, b) => b.date.localeCompare(a.date) || b.amountCents - a.amountCents).slice(0, 60);
 }
 
 /**
@@ -121,9 +188,9 @@ export function salaryCandidates(data: AppData, settings: Settings, today: ISODa
   const dismissed = new Set(settings.salary.dismissedKeys ?? []);
   const groups = new Map<string, Transaction[]>();
   for (const t of data.transactions) {
-    if (!isBankIncome(t) || t.date < since || t.date > today || t.amountCents < 30000) continue;
+    if (!isBankIncome(t) || t.date < since || t.date > today || t.amountCents < SALARY_SUGGEST_MIN_CENTS) continue;
     const key = salaryKey(t.description);
-    if (!key || dismissed.has(key)) continue;
+    if (!key || key.startsWith('frase:') || dismissed.has(key)) continue; // sem nome do pagador: só à mão
     const g = `${key}|${t.accountId ?? ''}`;
     groups.set(g, [...(groups.get(g) ?? []), t]);
   }
@@ -142,6 +209,7 @@ export function salaryCandidates(data: AppData, settings: Settings, today: ISODa
       months,
       bankSaysSalary,
       txIds: list.map((t) => t.id),
+      doc: payerDoc(recent[0].description),
     });
   }
   // mais provável primeiro: o banco disse salário, mais meses, maior valor
@@ -152,10 +220,14 @@ export type SalaryQuestion =
   | { kind: 'dois'; month: YearMonth; txs: Transaction[] } // dois créditos parecidos: qual é o salário?
   | { kind: 'valor'; month: YearMonth; tx: Transaction; expectedCents: Cents } // mesmo pagador, valor fora da margem
   | { kind: 'dobro'; month: YearMonth; tx: Transaction; manual: Transaction } // você já confirmou o previsto e o banco também trouxe
-  | { kind: 'reajuste'; newCents: Cents; months: YearMonth[] }; // valor diferente em dois meses seguidos
+  | { kind: 'reajuste'; newCents: Cents; months: YearMonth[] } // valor diferente em dois meses seguidos
+  | { kind: 'parecido'; month: YearMonth; txs: Transaction[] } // descrição parecida (ou identificação fraca): é o salário?
+  | { kind: 'sumiu'; month: YearMonth; amountCents: Cents; date: ISODate }; // o crédito associado não está mais no app
 
 export interface SalaryReconcile {
   link: { month: YearMonth; tx: Transaction; forecast?: Transaction }[]; // associações automáticas (sem dúvida)
+  /** O crédito associado saiu do app e voltou igual (mesma identificação do banco): a associação passa para ele. */
+  repoint: { month: YearMonth; from: string; to: string }[];
   questions: SalaryQuestion[];
 }
 
@@ -166,10 +238,20 @@ const activeLinks = (settings: Settings) => (settings.salary.links ?? []).filter
  * sozinho quando há exatamente um crédito do pagador confirmado, perto do dia esperado e dentro da margem de valor.
  */
 export function reconcileSalary(data: AppData, settings: Settings, today: ISODate): SalaryReconcile {
-  const out: SalaryReconcile = { link: [], questions: [] };
+  const out: SalaryReconcile = { link: [], repoint: [], questions: [] };
+  // associação cujo crédito sumiu (ex.: importação desfeita): procura o mesmo crédito importado de novo
+  const ids = new Set(data.transactions.map((t) => t.id));
+  const taken = new Set(activeLinks(settings).map((l) => l.txId));
+  for (const l of activeLinks(settings)) {
+    if (ids.has(l.txId)) continue;
+    const same = data.transactions.find((t) => isBankIncome(t) && !taken.has(t.id) && t.amountCents === l.amountCents && t.date === l.date && (l.fitId ? t.fitId === l.fitId : true) && (!l.payerKey || salaryKey(t.description) === l.payerKey));
+    if (same && (l.fitId || l.payerKey)) { out.repoint.push({ month: l.month, from: l.txId, to: same.id }); taken.add(same.id); }
+    else out.questions.push({ kind: 'sumiu', month: l.month, amountCents: l.amountCents, date: l.date });
+  }
   const src = settings.salary.bank;
   const rec = data.recurrences.find((r) => r.source === 'salary' && r.active);
   if (!src || !rec || settings.salary.amountCents <= 0) return out;
+  const weak = weakPayer(src) || !src.accountId;
   const expected = settings.salary.amountCents;
   const payDay = settings.salary.payDay;
   const linked = activeLinks(settings);
@@ -178,7 +260,8 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
   const undoneTx = new Set((settings.salary.links ?? []).filter((l) => l.undoneAt).map((l) => l.txId));
   const notSalary = new Set(settings.salary.notSalaryTxIds ?? []);
   const keepBoth = new Set(settings.salary.keepBothMonths ?? []);
-  const fromPayer = (t: Transaction) => isBankIncome(t) && salaryKey(t.description) === src.key && (!src.accountId || t.accountId === src.accountId);
+  const sameAccount = (t: Transaction) => !src.accountId || t.accountId === src.accountId;
+  const free = (t: Transaction) => isBankIncome(t) && sameAccount(t) && !linkedTx.has(t.id) && !undoneTx.has(t.id) && !notSalary.has(t.id);
   const undoneMonth = new Set((settings.salary.links ?? []).filter((l) => l.undoneAt).map((l) => l.month));
   // do início da recorrência (no máximo 6 meses atrás) até o mês que vem (salário que cai antes do dia)
   const from = rec.startMonth > addMonthsYM(monthOf(today), -6) ? rec.startMonth : addMonthsYM(monthOf(today), -6);
@@ -187,15 +270,24 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
     if (linkedMonth.has(ym) || keepBoth.has(ym) || undoneMonth.has(ym)) continue;
     const expectedDate = makeDate(ym, payDay);
     if (expectedDate > addDays(today, SALARY_DAY_WINDOW)) continue;
-    const near = data.transactions.filter((t) => fromPayer(t) && !linkedTx.has(t.id) && !undoneTx.has(t.id) && !notSalary.has(t.id) && Math.abs(diffDays(t.date, expectedDate)) <= SALARY_DAY_WINDOW);
-    if (!near.length) continue;
+    const inWindow = data.transactions.filter((t) => free(t) && Math.abs(diffDays(t.date, expectedDate)) <= SALARY_DAY_WINDOW);
+    const isWithin = (t: Transaction) => Math.abs(t.amountCents - expected) <= expected * SALARY_TOLERANCE;
+    const near = inWindow.filter((t) => payerMatch(src, t.description) === 'mesmo');
+    if (!near.length) {
+      // descrição parecida (outro CNPJ, uma palavra a mais ou a menos) e valor na margem: só pergunta
+      const like = inWindow.filter((t) => payerMatch(src, t.description) === 'parecido' && isWithin(t));
+      if (like.length) out.questions.push({ kind: 'parecido', month: ym, txs: like.sort((a, b) => a.date.localeCompare(b.date)) });
+      continue;
+    }
     const occ = data.transactions.find((t) => t.recurrenceId === rec.id && t.recurrenceMonth === ym);
-    const within = near.filter((t) => Math.abs(t.amountCents - expected) <= expected * SALARY_TOLERANCE);
+    const within = near.filter(isWithin);
     if (near.length >= 2) { out.questions.push({ kind: 'dois', month: ym, txs: near.sort((a, b) => a.date.localeCompare(b.date)) }); continue; }
     const tx = near[0];
     if (!within.length) { out.questions.push({ kind: 'valor', month: ym, tx, expectedCents: expected }); continue; }
     // previsão já confirmada por você como recebida: seria salário em dobro → perguntar
     if (occ && occ.status === 'paid') { out.questions.push({ kind: 'dobro', month: ym, tx, manual: occ }); continue; }
+    // identificação fraca (uma palavra só, sem CPF/CNPJ) ou sem conta: nunca associa sozinho
+    if (weak) { out.questions.push({ kind: 'parecido', month: ym, txs: [tx] }); continue; }
     out.link.push({ month: ym, tx, forecast: occ });
   }
   // reajuste: os dois últimos salários associados diferem mais de 10% do esperado, no mesmo sentido

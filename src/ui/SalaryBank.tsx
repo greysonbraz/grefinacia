@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react';
 import { Banknote, Info } from 'lucide-react';
-import { answerSalaryQuestion, confirmSalaryFromBank, dismissSalaryCandidate, relinkSalary, stopBankSalary, toast, undoSalaryLink, useStore } from '../state/store';
-import { reconcileSalary, salaryCandidates, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
-import type { SalaryLink } from '../lib/types';
+import { answerSalaryQuestion, confirmSalaryFromBank, dismissSalaryCandidate, linkSalaryManually, relinkSalary, stopBankSalary, toast, undoSalaryLink, useStore } from '../state/store';
+import { bankCreditsForPick, candidateFromTx, reconcileSalary, salaryCandidates, SALARY_SUGGEST_MIN_CENTS, salaryKey, weakPayer, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
+import type { SalaryLink, Transaction } from '../lib/types';
 import { centsToInput, formatBRL, parseMoney } from '../lib/money';
-import { capFirst, formatDateBR, monthLong } from '../lib/dates';
-import { Field, MoneyInput, Note, Sheet } from './kit';
+import { addMonthsYM, capFirst, diffDays, formatDateBR, makeDate, monthLong, monthOf, monthShortYear } from '../lib/dates';
+import { Field, MoneyInput, Note, Seg, Sheet } from './kit';
 
 /**
  * Salário pelo banco (Etapa 1b.1). Regras do dono: o app nunca decide sozinho que um crédito é salário; mostra a
@@ -53,6 +53,8 @@ function questionTitle(q: SalaryQuestion): string {
   if (q.kind === 'dois') return `Dois créditos do mesmo pagador perto do dia do salário (${monthLong(q.month)})`;
   if (q.kind === 'valor') return `Crédito de ${formatBRL(q.tx.amountCents)} com valor diferente do previsto (${monthLong(q.month)})`;
   if (q.kind === 'dobro') return `Salário de ${monthLong(q.month)} confirmado por você e também vindo do banco`;
+  if (q.kind === 'parecido') return `Crédito parecido com o salário em ${monthLong(q.month)}`;
+  if (q.kind === 'sumiu') return `O crédito do salário de ${monthLong(q.month)} não está mais no app`;
   return `O salário mudou para ${formatBRL(q.newCents)}?`;
 }
 
@@ -84,6 +86,7 @@ export function ConfirmSalarySheet({ c, onClose }: { c: SalaryCandidate; onClose
         <Field label="Valor esperado (R$)"><MoneyInput name="salario-banco" value={amount} onChange={setAmount} /></Field>
         <Field label="Dia em que costuma cair"><input name="dia-banco" inputMode="numeric" value={day} onChange={(e) => setDay(e.target.value.replace(/\D/g, '').slice(0, 2))} /></Field>
       </div>
+      {weakPayer(c) && <div className="hint" style={{ marginTop: 8 }}>A descrição não traz o nome completo do pagador nem CPF/CNPJ. Para não errar, o app vai perguntar todo mês antes de usar o crédito como salário.</div>}
       <div className="note">O lançamento do banco não é alterado. Quando o salário cair, a previsão do mês sai para a renda não contar duas vezes. Crédito com valor ou dia muito diferente vira pergunta. Dá para desfazer em Planejar → Salário.</div>
       <div className="btnrow"><button className="btn ghost" onClick={() => void no()}>Não é salário</button><button className="btn" disabled={busy || cents <= 0} onClick={() => void ok()}>Sim, é meu salário</button></div>
     </Sheet>
@@ -112,6 +115,26 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
       ))}
       <div className="note">O outro crédito continua como receita normal.</div>
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('nenhum', 'Certo, nenhum é o salário')}>Nenhum é o salário</button></div>
+    </Sheet>
+  );
+  if (q.kind === 'parecido') return (
+    <Sheet title={`Salário de ${monthLong(q.month)}`} onClose={onClose}>
+      {head}
+      <div className="hint">{q.txs.length > 1 ? 'Estes créditos têm' : 'Este crédito tem'} valor e dia de salário, mas a descrição não é igual à do pagador que você confirmou (ou ela é curta demais para ter certeza). O app não decide sozinho. É o salário deste mês?</div>
+      {q.txs.map((t) => (
+        <button key={t.id} className="kv rowbtn" disabled={busy} onClick={() => void answer(t.id, 'Salário associado')} style={{ width: '100%' }}>
+          <span>{t.description}<br /><span className="hint">{formatDateBR(t.date)} · toque se for o salário</span></span><b className="num">{formatBRL(t.amountCents)}</b>
+        </button>
+      ))}
+      <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('nenhum', 'Certo, não é o salário')}>Não é o salário</button></div>
+    </Sheet>
+  );
+  if (q.kind === 'sumiu') return (
+    <Sheet title={`Salário de ${monthLong(q.month)}`} onClose={onClose}>
+      {head}
+      <div className="kv"><span>Crédito associado</span><b className="num">{formatBRL(q.amountCents)} · {formatDateBR(q.date)}</b></div>
+      <div className="hint">Esse crédito saiu do app (por exemplo, a importação foi desfeita). Se o mesmo crédito for importado de novo, o app reencontra sozinho. Se não, devolva a previsão do salário deste mês.</div>
+      <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={onClose}>Esperar</button><button className="btn" disabled={busy} onClick={() => void answer('devolver', 'Previsão do salário devolvida')}>Devolver a previsão</button></div>
     </Sheet>
   );
   if (q.kind === 'valor') return (
@@ -150,9 +173,12 @@ export function SalaryBankCard() {
   const [confirm, setConfirm] = useState<SalaryCandidate | null>(null);
   const [ask, setAsk] = useState(false);
   const [undo, setUndo] = useState<SalaryLink | null>(null);
+  const [pick, setPick] = useState(false);
+  const today = useStore((s) => s.today);
   const src = settings.salary.bank;
+  const credits = useMemo(() => bankCreditsForPick(data, settings, today), [data, settings, today]);
   const links = [...(settings.salary.links ?? [])].sort((a, b) => b.month.localeCompare(a.month) || b.at.localeCompare(a.at)).slice(0, 12);
-  if (!src && !candidates.length && !links.length) return null;
+  if (!src && !candidates.length && !links.length && !credits.length) return null;
   const relink = async (l: SalaryLink) => {
     const err = await relinkSalary(l.month, l.txId);
     toast(err ?? 'Salário associado de novo', err ? 'err' : undefined);
@@ -173,6 +199,8 @@ export function SalaryBankCard() {
           </div>
         ))
       )}
+      {!src && !candidates.length && <div className="hint">Nenhum crédito foi sugerido como salário. Se o seu salário vem pelo banco, escolha o crédito abaixo.</div>}
+      {credits.length > 0 && <div className="btnrow"><button className="btn ghost sm" onClick={() => setPick(true)}>{src ? 'Associar um crédito à mão' : 'Escolher o crédito do salário à mão'}</button></div>}
       {questions.length > 0 && <div className="btnrow"><button className="btn sm" onClick={() => setAsk(true)}>Responder {questions.length} {questions.length === 1 ? 'dúvida' : 'dúvidas'}</button></div>}
       {links.length > 0 && (
         <>
@@ -194,7 +222,63 @@ export function SalaryBankCard() {
       {confirm && <ConfirmSalarySheet c={confirm} onClose={() => setConfirm(null)} />}
       {ask && questions[0] && <SalaryQuestionSheet q={questions[0]} total={questions.length} onClose={() => setAsk(false)} />}
       {undo && <UndoSalarySheet link={undo} onClose={() => setUndo(null)} />}
+      {pick && <PickCreditSheet credits={credits} identify={!src} onClose={() => setPick(false)} />}
     </div>
+  );
+}
+
+/**
+ * Escolha à mão (sem valor mínimo): sem salário pelo banco, o crédito escolhido vira a identificação para você
+ * confirmar; com salário pelo banco, o crédito é associado ao salário do mês que você escolher.
+ */
+function PickCreditSheet({ credits, identify, onClose }: { credits: Transaction[]; identify: boolean; onClose: () => void }) {
+  const data = useStore((s) => s.data);
+  const [tx, setTx] = useState<Transaction | null>(null);
+  if (tx && identify) return <ConfirmSalarySheet c={candidateFromTx(data, tx)} onClose={onClose} />;
+  if (tx) return <ManualLinkSheet tx={tx} onClose={onClose} />;
+  return (
+    <Sheet title={identify ? 'Qual crédito é o salário?' : 'Associar um crédito'} onClose={onClose}>
+      <div className="hint">Créditos do banco dos últimos 120 dias, de qualquer valor{identify ? ` (a sugestão automática só considera a partir de ${formatBRL(SALARY_SUGGEST_MIN_CENTS)})` : ''}.</div>
+      {credits.map((t) => {
+        const named = !salaryKey(t.description).startsWith('frase:');
+        return (
+          <button key={t.id} className="kv rowbtn" onClick={() => setTx(t)} style={{ width: '100%' }}>
+            <span>{t.description}<br /><span className="hint">{formatDateBR(t.date)}{identify && !named ? ' · sem nome do pagador: o app vai perguntar todo mês' : ''}</span></span><b className="num">{formatBRL(t.amountCents)}</b>
+          </button>
+        );
+      })}
+    </Sheet>
+  );
+}
+
+/** Associa um crédito ao salário de um mês, por sua escolha. */
+function ManualLinkSheet({ tx, onClose }: { tx: Transaction; onClose: () => void }) {
+  const settings = useStore((s) => s.settings);
+  const payDay = settings.salary.payDay;
+  const busyMonths = new Set((settings.salary.links ?? []).filter((l) => !l.undoneAt).map((l) => l.month));
+  const options = [-1, 0, 1].map((k) => addMonthsYM(monthOf(tx.date), k)).filter((m) => !busyMonths.has(m));
+  const best = [...options].sort((a, b) => Math.abs(diffDays(tx.date, makeDate(a, payDay))) - Math.abs(diffDays(tx.date, makeDate(b, payDay))))[0];
+  const [month, setMonth] = useState(best ?? '');
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    const err = await linkSalaryManually(month, tx.id);
+    setBusy(false);
+    if (err) return toast(err, 'err');
+    toast('Salário associado');
+    onClose();
+  };
+  return (
+    <Sheet title="Associar ao salário" onClose={onClose}>
+      <div className="kv"><span>{tx.description}<br /><span className="hint">{formatDateBR(tx.date)}</span></span><b className="num">{formatBRL(tx.amountCents)}</b></div>
+      {options.length ? (
+        <>
+          <Field label="Salário de qual mês?"><Seg value={month} onChange={setMonth} options={options.map((m) => [m, capFirst(monthShortYear(m))] as [string, string])} /></Field>
+          <div className="note">A previsão do salário deste mês sai para não contar duas vezes (dá para desfazer). O lançamento do banco não é alterado.</div>
+          <div className="btnrow"><button className="btn ghost" onClick={onClose}>Cancelar</button><button className="btn" disabled={busy || !month} onClick={() => void run()}>Associar</button></div>
+        </>
+      ) : <div className="hint">Os meses perto deste crédito já têm salário associado. Desfaça a associação do mês antes de escolher outro crédito.</div>}
+    </Sheet>
   );
 }
 
@@ -213,7 +297,8 @@ function UndoSalarySheet({ link, onClose }: { link: SalaryLink; onClose: () => v
       <div className="kv"><span>Mês</span><b>{monthLong(link.month)}</b></div>
       <div className="kv"><span>Previsão que volta</span><b className="num">{formatBRL(link.restore?.amountCents ?? link.forecastCents)}</b></div>
       <div className="kv"><span>Crédito do banco</span><b className="num">{formatBRL(link.amountCents)} · {formatDateBR(link.date)}</b></div>
-      <div className="note">O crédito do banco continua como está e passa a contar como outra receita. Este mês não é associado sozinho de novo. Antes, o app guarda uma cópia de segurança.</div>
+      {link.restore?.status === 'paid' && <div className="alert warn" style={{ marginTop: 8 }}><div><div className="t">Atenção</div><div className="s">Esta previsão tinha sido confirmada por você como recebida. Desfazer volta a contar as duas receitas no mês: a que você confirmou e o crédito do banco.</div></div></div>}
+      <div className="note">O crédito do banco continua como está e passa a contar como outra receita. Este mês não é associado sozinho de novo (dá para "Associar de novo"). Antes, o app guarda uma cópia de segurança.</div>
       <div className="btnrow"><button className="btn ghost" onClick={onClose}>Cancelar</button><button className="btn danger" disabled={busy} onClick={() => void run()}>Desfazer</button></div>
     </Sheet>
   );

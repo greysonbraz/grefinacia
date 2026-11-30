@@ -68,7 +68,7 @@ export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
     salary: {
       ...DEFAULT_SETTINGS.salary,
       ...s.salary,
-      bank: s.salary?.bank && typeof s.salary.bank.key === 'string' && s.salary.bank.key ? s.salary.bank : undefined,
+      bank: s.salary?.bank && typeof s.salary.bank.key === 'string' && s.salary.bank.key ? { ...s.salary.bank, doc: typeof s.salary.bank.doc === 'string' && /^\d{11,14}$/.test(s.salary.bank.doc) ? s.salary.bank.doc : undefined } : undefined,
       dismissedKeys: Array.isArray(s.salary?.dismissedKeys) ? s.salary.dismissedKeys.filter((x) => typeof x === 'string').slice(-100) : [],
       links: Array.isArray(s.salary?.links) ? s.salary.links.filter((l) => l && typeof l.month === 'string' && typeof l.txId === 'string' && Number.isFinite(l.amountCents) && Number.isFinite(l.forecastCents)).slice(-240) : [],
       notSalaryTxIds: Array.isArray(s.salary?.notSalaryTxIds) ? s.salary.notSalaryTxIds.filter((x) => typeof x === 'string').slice(-500) : [],

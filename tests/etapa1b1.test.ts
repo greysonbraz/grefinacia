@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { deleteDB } from 'idb';
-import { reconcileSalary, salaryCandidates, salaryKey, spendableView } from '../src/domain/salary';
+import { bankCreditsForPick, candidateFromTx, payerDoc, payerMatch, reconcileSalary, salaryCandidates, salaryKey, spendableView, weakPayer } from '../src/domain/salary';
 import { monthSummary } from '../src/domain/ledger';
 import { cashForecast } from '../src/domain/analysis';
 import { planNotifications } from '../src/domain/notifications';
@@ -9,7 +9,7 @@ import { validateImported } from '../src/services/validate';
 import { DEFAULT_SETTINGS, emptyData } from '../src/lib/defaults';
 import { addMonthsYM, makeDate, monthOf } from '../src/lib/dates';
 import type { AppData, Recurrence, Settings, Transaction } from '../src/lib/types';
-import { answerSalaryQuestion, confirmSalaryFromBank, getState, init, markPaid, reconcileSalaryNow, relinkSalary, rollDay, saveSalary, undoSalaryLink, upsert } from '../src/state/store';
+import { answerSalaryQuestion, confirmSalaryFromBank, getState, init, linkSalaryManually, markPaid, reconcileSalaryNow, relinkSalary, remove, rollDay, saveSalary, undoSalaryLink, upsert } from '../src/state/store';
 
 // Etapa 1b.1 — salário pelo banco (F3). Pagador "ACME LTDA", conta "a", salário de R$ 3.900 por volta do dia 5.
 let n = 0;
@@ -20,6 +20,7 @@ const forecast = (ym: string, p: Partial<Transaction> = {}): Transaction => ({ i
 const base = (): AppData => { const d = emptyData(); d.accounts = [{ id: 'a', name: 'Conta', kind: 'corrente', initialCents: 0, initialDate: '2026-01-01' }]; return d; };
 const withSalary = (s: Partial<Settings['salary']> = {}): Settings => ({ ...DEFAULT_SETTINGS, salary: { ...DEFAULT_SETTINGS.salary, amountCents: 390000, payDay: 5, bank: SRC, ...s } });
 const TODAY = '2026-11-29';
+const NONE = { link: [], repoint: [], questions: [] };
 
 describe('identificação do pagador e sugestão (nunca classifica sozinho)', () => {
   it('a identificação tira "Pix recebido", "salário", números e pontuação', () => {
@@ -49,7 +50,7 @@ describe('identificação do pagador e sugestão (nunca classifica sozinho)', ()
     d.recurrences = [REC];
     d.transactions = [forecast('2026-11'), credit({})];
     const r = reconcileSalary(d, withSalary({ bank: undefined }), TODAY);
-    expect(r).toEqual({ link: [], questions: [] });
+    expect(r).toEqual(NONE);
   });
 });
 
@@ -74,9 +75,9 @@ describe('associação do salário com a previsão (data ±7 dias, valor ±25%)'
     expect(r.questions[0]).toMatchObject({ kind: 'valor', month: '2026-11' });
   });
   it('fora da janela de ±7 dias ou de outro pagador/conta: não mexe', () => {
-    expect(run([credit({ date: '2026-11-20' })])).toEqual({ link: [], questions: [] });
-    expect(run([credit({ description: 'Pix recebido OUTRA EMPRESA' })])).toEqual({ link: [], questions: [] });
-    expect(run([credit({ accountId: 'b' })])).toEqual({ link: [], questions: [] });
+    expect(run([credit({ date: '2026-11-20' })])).toEqual(NONE);
+    expect(run([credit({ description: 'Pix recebido OUTRA EMPRESA' })])).toEqual(NONE);
+    expect(run([credit({ accountId: 'b' })])).toEqual(NONE);
   });
   it('bônus perto do dia do salário: dois créditos → pergunta qual é o salário', () => {
     const r = run([credit({ date: '2026-11-05' }), credit({ date: '2026-11-08', amountCents: 150000 })]);
@@ -101,10 +102,10 @@ describe('associação do salário com a previsão (data ±7 dias, valor ±25%)'
   });
   it('classificação manual vale: "não é salário", "os dois estão certos" e mês desfeito não são associados de novo', () => {
     const c = credit({});
-    expect(run([c], { notSalaryTxIds: [c.id] })).toEqual({ link: [], questions: [] });
-    expect(run([c], { keepBothMonths: ['2026-11'] })).toEqual({ link: [], questions: [] });
+    expect(run([c], { notSalaryTxIds: [c.id] })).toEqual(NONE);
+    expect(run([c], { keepBothMonths: ['2026-11'] })).toEqual(NONE);
     const undone = { month: '2026-11', txId: 'outro', amountCents: 1, date: '2026-11-05', forecastCents: 1, how: 'auto' as const, at: 'x', undoneAt: 'y' };
-    expect(run([c], { links: [undone] })).toEqual({ link: [], questions: [] });
+    expect(run([c], { links: [undone] })).toEqual(NONE);
   });
   it('previsão já confirmada por você + crédito do banco: pergunta (salário em dobro)', () => {
     const d = base();
@@ -125,6 +126,7 @@ describe('associação do salário com a previsão (data ±7 dias, valor ±25%)'
     const link = (month: string, amountCents: number) => ({ month, txId: 't' + month, amountCents, date: makeDate(month, 5), forecastCents: 390000, how: 'auto' as const, at: 'x' });
     const d = base();
     d.recurrences = [{ ...REC, startMonth: '2026-11' }];
+    d.transactions = ['2026-10', '2026-11'].map((m) => credit({ id: 't' + m, date: makeDate(m, 5) }));
     const links = [link('2026-10', 450000), link('2026-11', 450000)];
     expect(reconcileSalary(d, withSalary({ links }), TODAY).questions).toEqual([{ kind: 'reajuste', newCents: 450000, months: ['2026-11', '2026-10'] }]);
     expect(reconcileSalary(d, withSalary({ links, ignoredRaiseCents: 440000 }), TODAY).questions).toEqual([]);
@@ -282,5 +284,191 @@ describe('salário pelo banco no aparelho (confirmar, desfazer, perguntas)', () 
     await saveSalary(400000, 1, 20, 10, 'a');
     expect(occ()).toEqual([]);
     expect(monthSummary(getState().data, ym()).incomeCents).toBe(390000 + (monthOf(makeDate(addMonthsYM(ym(), -1), 1)) === ym() ? 390000 : 0));
+  });
+});
+
+// ======================= verificações pedidas pelo dono antes da aprovação (30/11/2026) =======================
+describe('verificação 3 — salário abaixo de R$ 300 e identificação à mão', () => {
+  it('abaixo de R$ 300 não é sugerido sozinho, mas aparece para escolher à mão e funciona igual depois de confirmado', () => {
+    const d = base();
+    d.transactions = [credit({ amountCents: 25000, date: '2026-10-05' }), credit({ id: 'small', amountCents: 25000 })];
+    expect(salaryCandidates(d, DEFAULT_SETTINGS, TODAY)).toEqual([]);
+    const pick = bankCreditsForPick(d, DEFAULT_SETTINGS, TODAY);
+    expect(pick.map((t) => t.id)).toContain('small');
+    const c = candidateFromTx(d, pick.find((t) => t.id === 'small')!);
+    expect(c).toMatchObject({ key: 'acme ltda', amountCents: 25000, payDay: 5, months: 2 });
+    d.recurrences = [{ ...REC, startMonth: '2026-11', amountCents: 25000 }];
+    d.transactions.push(forecast('2026-11', { amountCents: 25000 }));
+    const r = reconcileSalary(d, withSalary({ amountCents: 25000, bank: { ...SRC, key: c.key } }), TODAY);
+    expect(r.link.map((l) => l.tx.id)).toEqual(['small']);
+  });
+  it('descrição sem nome do pagador ("CRED SALARIO"): só à mão, e o app pergunta todo mês (nunca associa sozinho)', () => {
+    const d = base();
+    const tx = credit({ description: 'CRED SALARIO', categoryId: 'salario', kind: 'salario' });
+    d.transactions = [tx, forecast('2026-11')];
+    d.recurrences = [{ ...REC, startMonth: '2026-11' }];
+    expect(salaryCandidates(d, DEFAULT_SETTINGS, TODAY)).toEqual([]);
+    const c = candidateFromTx(d, tx);
+    expect(c.key).toBe('frase:cred salario');
+    expect(weakPayer(c)).toBe(true);
+    const r = reconcileSalary(d, withSalary({ bank: { ...SRC, key: c.key } }), TODAY);
+    expect(r.link).toEqual([]);
+    expect(r.questions).toMatchObject([{ kind: 'parecido', month: '2026-11' }]);
+  });
+});
+
+describe('verificação 4 — mudanças na descrição do pagador', () => {
+  const SRCDOC = { ...SRC, doc: '12345678000190' };
+  it('o mesmo pagador escrito de jeitos diferentes continua sendo o mesmo', () => {
+    for (const d of ['Pix recebido - ACME LTDA 12.345.678/0001-90', 'PIX RECEBIDO ACME LTDA', 'TED ACME LTDA FOLHA 11/2026', 'Crédito de salário ACME LTDA', 'Pix recebido: "Cp :00000000-ACME LTDA"', 'PIX REC ACME LTDA', 'Pix recebido - ACME LTDA (filial)', 'LTDA ACME - SALARIO NOV'])
+      expect([d, payerMatch(SRCDOC, d)]).toEqual([d, 'mesmo']);
+  });
+  it('outro CNPJ, palavra a mais ou a menos: "parecido" (só pergunta); outro nome: nada', () => {
+    expect(payerDoc('Pix recebido - ACME LTDA 99.999.999/0001-99')).toBe('99999999000199');
+    expect(payerMatch(SRCDOC, 'Pix recebido - ACME LTDA 99.999.999/0001-99')).toBe('parecido');
+    expect(payerMatch(SRCDOC, 'PIX RECEBIDO ACME COMERCIO LTDA')).toBe('parecido');
+    expect(payerMatch(SRCDOC, 'PIX RECEBIDO ACME')).toBe('parecido');
+    expect(payerMatch(SRCDOC, 'PIX RECEBIDO BETA LTDA')).toBe('outro'); // só o "LTDA" em comum não aproxima
+    expect(payerMatch(SRCDOC, 'Pix recebido Maria Souza')).toBe('outro');
+  });
+  const run = (txs: Transaction[], src: Settings['salary']['bank'] = SRCDOC) => {
+    const d = base();
+    d.recurrences = [{ ...REC, startMonth: '2026-11' }];
+    d.transactions = [forecast('2026-11'), ...txs];
+    return reconcileSalary(d, withSalary({ bank: src }), TODAY);
+  };
+  it('crédito parecido com valor e dia de salário: pergunta, nunca associa sozinho', () => {
+    for (const desc of ['Pix recebido - ACME LTDA 99.999.999/0001-99', 'PIX RECEBIDO ACME COMERCIO LTDA']) {
+      const r = run([credit({ description: desc })]);
+      expect(r.link).toEqual([]);
+      expect(r.questions).toMatchObject([{ kind: 'parecido', month: '2026-11' }]);
+    }
+  });
+  it('outro pagador com o mesmo valor e no mesmo dia: ignorado', () => {
+    expect(run([credit({ description: 'PIX RECEBIDO BETA SERVICOS LTDA' })])).toEqual(NONE);
+  });
+  it('pagador de uma palavra só e sem CPF/CNPJ ("PIX RECEBIDO MARIA"): sempre pergunta', () => {
+    const src = { ...SRC, key: salaryKey('PIX RECEBIDO MARIA') };
+    expect(weakPayer(src)).toBe(true);
+    const r = run([credit({ description: 'PIX RECEBIDO MARIA' })], src);
+    expect(r.link).toEqual([]);
+    expect(r.questions.map((q) => q.kind)).toEqual(['parecido']);
+    // com CPF na descrição a identificação fica forte
+    const strong = { ...SRC, key: 'maria', doc: '12345678900' };
+    expect(run([credit({ description: 'PIX RECEBIDO MARIA 123.456.789-00' })], strong).link).toHaveLength(1);
+  });
+  it('sem conta definida no pagador: pergunta em vez de associar', () => {
+    const r = run([credit({})], { ...SRC, accountId: undefined });
+    expect(r.link).toEqual([]);
+    expect(r.questions.map((q) => q.kind)).toEqual(['parecido']);
+  });
+  it('salário do pagador certo + crédito parecido no mesmo período: associa só o certo; o parecido fica como receita normal', () => {
+    const r = run([credit({ id: 'ok' }), credit({ id: 'other', description: 'Pix recebido - ACME LTDA 99.999.999/0001-99', amountCents: 380000 })]);
+    expect(r.link.map((l) => l.tx.id)).toEqual(['ok']);
+    expect(r.questions).toEqual([]);
+  });
+});
+
+describe('verificação 5 — desfazer e associar de novo nunca duplicam', () => {
+  beforeEach(async () => {
+    await closeDB();
+    await deleteDB('grefinacia');
+    await init();
+    await upsert('accounts', { id: 'a', name: 'Conta', kind: 'corrente', initialCents: 0, initialDate: '2026-01-01' });
+  });
+  const T = () => getState().today;
+  const ym = () => monthOf(T());
+  const occ = () => getState().data.transactions.filter((t) => t.recurrenceId === 'salary' && t.recurrenceMonth === ym());
+  const active = () => (getState().settings.salary.links ?? []).filter((l) => !l.undoneAt && l.month === ym());
+  const income = () => monthSummary(getState().data, ym()).incomeCents;
+  const setup = async () => {
+    await upsert('transactions', credit({ id: 'cur', date: makeDate(ym(), 1), paidDate: makeDate(ym(), 1) }));
+    await confirmSalaryFromBank({ key: 'acme ltda', label: 'ACME', accountId: 'a' }, 390000, 1);
+    expect(active()).toHaveLength(1);
+  };
+  // em qualquer momento: no máximo uma associação no mês, e previsão só quando não há associação
+  const invariant = (extra = 0) => {
+    expect(active().length).toBeLessThanOrEqual(1);
+    expect(occ()).toHaveLength(active().length ? 0 : 1);
+    expect(income()).toBe(390000 + extra + (active().length ? 0 : 390000)); // crédito + (previsão só se desfeito)
+  };
+
+  it('desfazer e associar de novo várias vezes seguidas', async () => {
+    await setup();
+    for (let i = 0; i < 3; i++) {
+      expect(await undoSalaryLink(ym())).toBeNull();
+      invariant();
+      await rollDay();
+      invariant();
+      expect(await relinkSalary(ym(), 'cur')).toBeNull();
+      invariant();
+    }
+  });
+  it('toque duplo em "Associar de novo" e em "Desfazer"', async () => {
+    await setup();
+    await undoSalaryLink(ym());
+    const res = await Promise.all([relinkSalary(ym(), 'cur'), relinkSalary(ym(), 'cur')]);
+    expect(res.filter((x) => x === null)).toHaveLength(1);
+    invariant();
+    const res2 = await Promise.all([undoSalaryLink(ym()), undoSalaryLink(ym())]);
+    expect(res2.filter((x) => x === null)).toHaveLength(1);
+    invariant();
+  });
+  it('desfazer enquanto o app vira o dia ou sincroniza', async () => {
+    await setup();
+    await Promise.all([undoSalaryLink(ym()), rollDay(), reconcileSalaryNow(), rollDay()]);
+    invariant();
+    await Promise.all([relinkSalary(ym(), 'cur'), rollDay(), reconcileSalaryNow()]);
+    invariant();
+  });
+  it('duas respostas ao mesmo tempo (toque em dois créditos) associam só um', async () => {
+    await confirmSalaryFromBank({ key: 'acme ltda', label: 'ACME', accountId: 'a' }, 390000, 1);
+    await upsert('transactions', [credit({ id: 's1', date: makeDate(ym(), 1) }), credit({ id: 's2', date: makeDate(ym(), 1) })]);
+    const q = reconcileSalary(getState().data, getState().settings, T()).questions[0];
+    expect(q.kind).toBe('dois');
+    await Promise.all([answerSalaryQuestion(q, 's1'), answerSalaryQuestion(q, 's2')]);
+    expect(active()).toHaveLength(1);
+    expect(occ()).toEqual([]);
+  });
+  it('associar à mão recusa mês já associado e crédito já usado em outro mês', async () => {
+    await setup();
+    await upsert('transactions', credit({ id: 'outro', amountCents: 10000, description: 'Pix recebido Fulano', date: makeDate(ym(), 1) }));
+    expect(await linkSalaryManually(ym(), 'outro')).toMatch(/já tem um salário/);
+    expect(await linkSalaryManually(addMonthsYM(ym(), 1), 'cur')).toMatch(/já está associado/);
+    invariant(10000);
+  });
+  it('crédito apagado e importado de novo (mesma identificação do banco): a associação passa para ele, sem previsão e sem pergunta', async () => {
+    await setup();
+    const fit = getState().data.transactions.find((t) => t.id === 'cur')!.fitId;
+    await remove('transactions', 'cur');
+    await upsert('transactions', credit({ id: 'cur2', fitId: fit, date: makeDate(ym(), 1), paidDate: makeDate(ym(), 1) }));
+    await rollDay();
+    expect(active()).toMatchObject([{ txId: 'cur2' }]);
+    expect(reconcileSalary(getState().data, getState().settings, T()).questions).toEqual([]);
+    invariant();
+    expect(spendableView(getState().data, getState().settings, ym(), T()).incomeSource).toBe('recebido');
+  });
+  it('crédito apagado e não importado de novo: pergunta e "Devolver a previsão" devolve uma só', async () => {
+    await setup();
+    await remove('transactions', 'cur');
+    await rollDay();
+    const q = reconcileSalary(getState().data, getState().settings, T()).questions;
+    expect(q.map((x) => x.kind)).toEqual(['sumiu']);
+    await Promise.all([answerSalaryQuestion(q[0], 'devolver'), answerSalaryQuestion(q[0], 'devolver')]);
+    expect(occ()).toHaveLength(1);
+    expect(active()).toEqual([]);
+    expect(income()).toBe(390000); // só a previsão
+  });
+  it('se houver duas previsões no mesmo mês (dado antigo com defeito), associar tira as duas e desfazer devolve uma', async () => {
+    await saveSalary(390000, 1, 0, 0, 'a');
+    const one = occ()[0];
+    await upsert('transactions', { ...one, id: 'copia' });
+    expect(occ()).toHaveLength(2);
+    await confirmSalaryFromBank({ key: 'acme ltda', label: 'ACME', accountId: 'a' }, 390000, 1);
+    await upsert('transactions', credit({ id: 'cur', date: makeDate(ym(), 1) }));
+    await reconcileSalaryNow();
+    expect(occ()).toEqual([]);
+    await undoSalaryLink(ym());
+    expect(occ()).toHaveLength(1);
   });
 });

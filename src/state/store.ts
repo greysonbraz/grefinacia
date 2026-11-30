@@ -9,7 +9,7 @@ import { todayISO, monthOf, nowISOTime, makeDate } from '../lib/dates';
 import { uid } from '../lib/ids';
 import * as db from '../db/db';
 import { materializeRecurrences, setCardMonthMode, transactionFromRecurrence } from '../domain/ledger';
-import { linkedMonths, reconcileSalary, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
+import { linkedMonths, reconcileSalary, salaryKey, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
 import { notify } from '../services/haptics';
 import { makeSnapshot } from '../domain/networth';
 import { evaluateAlerts, planNotifications, salaryReceivedAlert, type ImmediateAlert } from '../domain/notifications';
@@ -480,12 +480,31 @@ export async function saveSalary(amountCents: number, payDay: number, savePct: n
 // confirmação; a previsão do mês sai quando o salário chega (sem contar duas vezes); tudo pode ser desfeito.
 const salaryRec = () => state.data.recurrences.find((r) => r.source === 'salary');
 
+// Uma operação de salário por vez (toque duplo, virada do dia e sincronização não se atropelam).
+let salaryQueue: Promise<unknown> = Promise.resolve();
+let salaryRunning = false;
+function salaryOp<T>(fn: () => Promise<T>): Promise<T> {
+  const run = salaryQueue.then(async () => {
+    salaryRunning = true;
+    try {
+      return await fn();
+    } finally {
+      salaryRunning = false;
+    }
+  });
+  salaryQueue = run.catch(() => undefined);
+  return run;
+}
+
 /** Você confirmou: este pagador é o seu salário. Usa o valor e o dia que você ajustou. */
-export async function confirmSalaryFromBank(c: Pick<SalaryCandidate, 'key' | 'label' | 'accountId'>, amountCents: number, payDay: number): Promise<void> {
-  await db.createSafetyCopy('salario', state.data, state.settings);
-  const s = state.settings.salary;
-  await updateSettings({ salary: { ...s, bank: { key: c.key, label: c.label, accountId: c.accountId, confirmedAt: new Date().toISOString() }, dismissedKeys: (s.dismissedKeys ?? []).filter((k) => k !== c.key) } });
-  await saveSalary(amountCents, payDay, s.savePct, s.investPct, c.accountId ?? s.accountId);
+export function confirmSalaryFromBank(c: Pick<SalaryCandidate, 'key' | 'label' | 'accountId' | 'doc'>, amountCents: number, payDay: number): Promise<void> {
+  return salaryOp(async () => {
+    await db.createSafetyCopy('salario', state.data, state.settings);
+    const s = state.settings.salary;
+    await updateSettings({ salary: { ...s, bank: { key: c.key, label: c.label, accountId: c.accountId, confirmedAt: new Date().toISOString(), doc: c.doc }, dismissedKeys: (s.dismissedKeys ?? []).filter((k) => k !== c.key) } });
+    await saveSalary(amountCents, payDay, s.savePct, s.investPct, c.accountId ?? s.accountId);
+    await reconcileSalaryInner();
+  });
 }
 
 /** "Não é salário": o app não sugere mais este pagador. */
@@ -495,99 +514,142 @@ export async function dismissSalaryCandidate(key: string): Promise<void> {
 }
 
 /** Para de reconhecer o salário pelo banco. As associações já feitas continuam (cada uma pode ser desfeita). */
-export async function stopBankSalary(): Promise<void> {
-  await updateSettings({ salary: { ...state.settings.salary, bank: undefined } });
+export function stopBankSalary(): Promise<void> {
+  return salaryOp(() => updateSettings({ salary: { ...state.settings.salary, bank: undefined } }));
 }
 
 /**
  * Associa créditos do banco à previsão do salário: a previsão daquele mês sai (guardada no histórico para desfazer)
  * e o mês é pulado na recorrência. O lançamento do banco não é tocado. Cópia de segurança antes.
+ * Recusa mês que já tem salário associado e crédito já associado (nunca dois salários no mesmo mês).
  */
-async function linkSalary(items: { month: string; tx: Transaction; how: 'auto' | 'voce' }[]): Promise<void> {
-  const rec = salaryRec();
-  const s = state.settings.salary;
-  const busy = new Set((s.links ?? []).filter((l) => !l.undoneAt).flatMap((l) => [l.month, l.txId]));
-  items = items.filter((i) => !busy.has(i.month) && !busy.has(i.tx.id) && state.data.transactions.some((t) => t.id === i.tx.id));
-  if (!rec || !items.length) return;
+async function linkSalary(items: { month: string; tx: Transaction; how: 'auto' | 'voce' }[]): Promise<number> {
+  const busy = () => new Set((state.settings.salary.links ?? []).filter((l) => !l.undoneAt).flatMap((l) => [l.month, l.txId]));
+  const ok = (list: typeof items) => {
+    const b = busy();
+    const seen = new Set<string>();
+    return list.filter((i) => {
+      if (b.has(i.month) || b.has(i.tx.id) || seen.has(i.month) || seen.has(i.tx.id) || !state.data.transactions.some((t) => t.id === i.tx.id)) return false;
+      seen.add(i.month).add(i.tx.id);
+      return true;
+    });
+  };
+  if (!salaryRec() || !ok(items).length) return 0;
   await db.createSafetyCopy('salario', state.data, state.settings);
+  const rec = salaryRec();
+  items = ok(items); // confere de novo depois da cópia (o estado pode ter mudado)
+  if (!rec || !items.length) return 0;
   const at = new Date().toISOString();
   const drop: string[] = [];
   const links: SalaryLink[] = items.map(({ month, tx, how }) => {
-    const occ = state.data.transactions.find((t) => t.recurrenceId === rec.id && t.recurrenceMonth === month);
-    if (occ) drop.push(occ.id);
+    // todas as previsões do mês saem (se por algum motivo houver mais de uma, nenhuma fica contando)
+    const occs = state.data.transactions.filter((t) => t.recurrenceId === rec.id && t.recurrenceMonth === month);
+    drop.push(...occs.map((o) => o.id));
+    const occ = occs.find((o) => o.status === 'paid') ?? occs[0];
     return {
       month, txId: tx.id, amountCents: tx.amountCents, date: tx.date, forecastCents: occ?.amountCents ?? rec.amountCents, how, at,
+      fitId: tx.fitId, payerKey: salaryKey(tx.description),
       restore: occ ? { id: occ.id, status: occ.status, date: occ.date, paidDate: occ.paidDate, accountId: occ.accountId, amountCents: occ.amountCents } : undefined,
     };
   });
+  // ordem segura: primeiro o histórico (marca o mês como associado), depois o pulo do mês, por último a previsão sai
+  await updateSettings({ salary: { ...state.settings.salary, links: [...(state.settings.salary.links ?? []), ...links].slice(-240) } });
   await upsert('recurrences', { ...rec, skipMonths: [...new Set([...(rec.skipMonths ?? []), ...items.map((i) => i.month)])] });
   if (drop.length) await remove('transactions', drop);
-  await updateSettings({ salary: { ...state.settings.salary, links: [...(state.settings.salary.links ?? []), ...links].slice(-240) } });
   const last = links[links.length - 1];
   if (last.month === monthOf(state.today)) {
     const a = salaryReceivedAlert(state.data, state.settings, last.month, state.today);
     if (a) await fireOnce(a);
   }
+  return links.length;
 }
 
-/** Associa sozinho só o que não tem dúvida (um crédito do pagador confirmado, no dia e no valor esperados). */
-export async function reconcileSalaryNow(): Promise<number> {
+/** Associa sozinho só o que não tem dúvida; reaponta a associação para o mesmo crédito importado de novo. */
+async function reconcileSalaryInner(): Promise<number> {
   const r = reconcileSalary(state.data, state.settings, state.today);
+  if (r.repoint.length) {
+    const s = state.settings.salary;
+    await updateSettings({ salary: { ...s, links: (s.links ?? []).map((l) => { const p = !l.undoneAt && r.repoint.find((x) => x.month === l.month && x.from === l.txId); return p ? { ...l, txId: p.to } : l; }) } });
+  }
   if (!r.link.length) return 0;
-  await linkSalary(r.link.map((l) => ({ month: l.month, tx: l.tx, how: 'auto' as const })));
-  return r.link.length;
+  return linkSalary(r.link.map((l) => ({ month: l.month, tx: l.tx, how: 'auto' as const })));
+}
+export async function reconcileSalaryNow(): Promise<number> {
+  if (salaryRunning) return 0; // uma operação de salário está em andamento e confere no fim
+  return salaryOp(reconcileSalaryInner);
 }
 
 /** Sua resposta a uma dúvida sobre o salário. */
-export async function answerSalaryQuestion(q: SalaryQuestion, choice: string): Promise<void> {
-  const s = state.settings.salary;
-  const notSalary = async (ids: string[]) => updateSettings({ salary: { ...state.settings.salary, notSalaryTxIds: [...new Set([...(state.settings.salary.notSalaryTxIds ?? []), ...ids])] } });
-  if (q.kind === 'dois') {
-    if (choice === 'nenhum') return notSalary(q.txs.map((t) => t.id));
-    const tx = q.txs.find((t) => t.id === choice);
-    if (tx) await linkSalary([{ month: q.month, tx, how: 'voce' }]);
-  } else if (q.kind === 'valor') {
-    if (choice === 'sim') await linkSalary([{ month: q.month, tx: q.tx, how: 'voce' }]);
-    else await notSalary([q.tx.id]);
-  } else if (q.kind === 'dobro') {
-    // "é o mesmo": fica o do banco e sai o que você tinha confirmado (guardado no histórico para desfazer)
-    if (choice === 'mesmo') await linkSalary([{ month: q.month, tx: q.tx, how: 'voce' }]);
-    else await updateSettings({ salary: { ...s, keepBothMonths: [...new Set([...(s.keepBothMonths ?? []), q.month])] } });
-  } else if (q.kind === 'reajuste') {
-    if (choice === 'aceitar') await saveSalary(q.newCents, s.payDay, s.savePct, s.investPct, s.accountId);
-    else await updateSettings({ salary: { ...s, ignoredRaiseCents: q.newCents } });
-  }
+export function answerSalaryQuestion(q: SalaryQuestion, choice: string): Promise<void> {
+  return salaryOp(async () => {
+    const s = state.settings.salary;
+    const notSalary = async (ids: string[]) => updateSettings({ salary: { ...state.settings.salary, notSalaryTxIds: [...new Set([...(state.settings.salary.notSalaryTxIds ?? []), ...ids])] } });
+    if (q.kind === 'dois' || q.kind === 'parecido') {
+      if (choice === 'nenhum') return notSalary(q.txs.map((t) => t.id));
+      const tx = q.txs.find((t) => t.id === choice);
+      if (tx) await linkSalary([{ month: q.month, tx, how: 'voce' }]);
+    } else if (q.kind === 'valor') {
+      if (choice === 'sim') await linkSalary([{ month: q.month, tx: q.tx, how: 'voce' }]);
+      else await notSalary([q.tx.id]);
+    } else if (q.kind === 'dobro') {
+      // "é o mesmo": fica o do banco e sai o que você tinha confirmado (guardado no histórico para desfazer)
+      if (choice === 'mesmo') await linkSalary([{ month: q.month, tx: q.tx, how: 'voce' }]);
+      else await updateSettings({ salary: { ...s, keepBothMonths: [...new Set([...(s.keepBothMonths ?? []), q.month])] } });
+    } else if (q.kind === 'reajuste') {
+      if (choice === 'aceitar') {
+        await saveSalary(q.newCents, s.payDay, s.savePct, s.investPct, s.accountId);
+        await reconcileSalaryInner();
+      } else await updateSettings({ salary: { ...s, ignoredRaiseCents: q.newCents } });
+    } else if (q.kind === 'sumiu' && choice === 'devolver') {
+      await undoSalaryInner(q.month);
+    }
+  });
 }
 
 /**
  * Desfaz a associação de um mês: a previsão volta exatamente como estava (ou é refeita pela recorrência) e o crédito
  * do banco continua como está, contando como outra receita. O mês não é associado sozinho de novo.
  */
-export async function undoSalaryLink(month: string): Promise<string | null> {
-  const s = state.settings.salary;
-  const link = (s.links ?? []).find((l) => l.month === month && !l.undoneAt);
+export function undoSalaryLink(month: string): Promise<string | null> {
+  return salaryOp(() => undoSalaryInner(month));
+}
+async function undoSalaryInner(month: string): Promise<string | null> {
+  const link = (state.settings.salary.links ?? []).find((l) => l.month === month && !l.undoneAt);
   if (!link) return 'Associação não encontrada.';
   await db.createSafetyCopy('salario', state.data, state.settings);
-  await updateSettings({ salary: { ...s, links: (s.links ?? []).map((l) => (l === link ? { ...l, undoneAt: new Date().toISOString() } : l)) } });
+  const s = state.settings.salary;
+  await updateSettings({ salary: { ...s, links: (s.links ?? []).map((l) => (l.month === month && !l.undoneAt ? { ...l, undoneAt: new Date().toISOString() } : l)) } });
   const rec = salaryRec();
   if (!rec) return null;
-  await upsert('recurrences', { ...rec, skipMonths: (rec.skipMonths ?? []).filter((m) => m !== month) });
+  // ordem segura: primeiro a previsão volta (com o mês ainda pulado), depois o mês deixa de ser pulado;
+  // assim a criação automática do mês nunca encontra o mês vazio e não gera uma segunda previsão
   const exists = state.data.transactions.some((t) => t.recurrenceId === rec.id && t.recurrenceMonth === month);
   if (link.restore && !exists && month >= rec.startMonth) {
     const r = link.restore;
     await upsert('transactions', { ...transactionFromRecurrence(rec, month, state.data.cards), id: r.id, status: r.status, date: r.date, paidDate: r.paidDate, accountId: r.accountId, amountCents: r.amountCents });
   }
+  const cur = salaryRec() ?? rec;
+  await upsert('recurrences', { ...cur, skipMonths: (cur.skipMonths ?? []).filter((m) => m !== month) });
   await rollDay();
   return null;
 }
 
 /** Associa de novo, por escolha sua, um crédito cuja associação foi desfeita. */
-export async function relinkSalary(month: string, txId: string): Promise<string | null> {
-  const tx = state.data.transactions.find((t) => t.id === txId);
-  if (!tx) return 'O crédito do banco não está mais no app.';
-  if ((state.settings.salary.links ?? []).some((l) => !l.undoneAt && (l.month === month || l.txId === txId))) return 'Este mês já tem um salário associado.';
-  await linkSalary([{ month, tx, how: 'voce' }]);
-  return null;
+export function relinkSalary(month: string, txId: string): Promise<string | null> {
+  return linkSalaryManually(month, txId);
+}
+
+/** Você escolhe o crédito do salário de um mês (qualquer valor, qualquer pagador). */
+export function linkSalaryManually(month: string, txId: string): Promise<string | null> {
+  return salaryOp(async () => {
+    const tx = state.data.transactions.find((t) => t.id === txId);
+    if (!tx) return 'O crédito do banco não está mais no app.';
+    if (!salaryRec()) return 'Cadastre o salário antes (Planejar → Salário).';
+    const active = (state.settings.salary.links ?? []).filter((l) => !l.undoneAt);
+    if (active.some((l) => l.month === month)) return 'Este mês já tem um salário associado. Desfaça antes para escolher outro.';
+    if (active.some((l) => l.txId === txId)) return 'Este crédito já está associado a outro mês.';
+    return (await linkSalary([{ month, tx, how: 'voce' }])) ? null : 'Não foi possível associar.';
+  });
 }
 
 // ---------- investimentos ----------

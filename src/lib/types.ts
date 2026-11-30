@@ -422,6 +422,7 @@ export interface SalaryBankSource {
   label: string; // como aparece no extrato
   accountId?: string;
   confirmedAt: string;
+  doc?: string; // CPF/CNPJ que aparece na descrição, quando houver (outro número = outro pagador)
 }
 
 /**
@@ -437,6 +438,8 @@ export interface SalaryLink {
   how: 'auto' | 'voce';
   at: string;
   undoneAt?: string;
+  fitId?: string; // identificação do crédito no banco (para reencontrar se ele for importado de novo)
+  payerKey?: string;
   /** A previsão como estava antes de sair (para desfazer devolvendo exatamente a mesma). */
   restore?: { id: string; status: 'pending' | 'paid'; date: ISODate; paidDate?: ISODate; accountId?: string; amountCents: Cents };
 }

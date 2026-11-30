@@ -317,6 +317,12 @@ try {
     await page.waitForTimeout(500);
     t = await text();
     ok(t.includes('desfeita') && t.includes('Associar de novo'), 'salário: desfazer devolve a previsão e permite associar de novo');
+    await page.getByRole('button', { name: 'Associar um crédito à mão' }).click();
+    await page.waitForTimeout(200);
+    t = await text();
+    ok(t.includes('Associar um crédito') && t.includes('de qualquer valor') && t.includes('R$ 3.900,00'), 'salário: escolha à mão lista os créditos do banco, sem valor mínimo');
+    await shot('14-salario-escolher');
+    await page.locator('.sheet').getByRole('button', { name: 'Fechar' }).click().catch(() => page.keyboard.press('Escape'));
   }
 
   // Etapa 1a: cartão, compra parcelada, fatura em destaque, sem Pagar antes de fechar, excluir "todas", aviso de pagamento de fatura
