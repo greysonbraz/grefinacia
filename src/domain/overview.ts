@@ -3,7 +3,7 @@ import { addDays, addMonthsYM, endOfMonth, monthOf } from '../lib/dates';
 import { monthSummary, overdueBills, projectedMonthEndBalance, totalBalance, upcomingBills, type MonthSummary } from './ledger';
 import { portfolioFromData, type Position, type PortfolioTotals } from './portfolio';
 import { netWorthAt, type NetWorth } from './networth';
-import { spendableView, type SpendableView } from './salary';
+import { salaryDoubtMonths, spendableView, type SpendableView } from './salary';
 import { dividendRows, forecastMonth, type DividendRow, type Forecast } from './dividends';
 
 export interface BudgetStatus {
@@ -56,7 +56,10 @@ export function computeOverview(data: AppData, settings: Settings, today: ISODat
   const prevEnd = endOfMonth(prevYm);
   const hasHistory = data.accounts.some((a) => a.initialDate <= prevEnd) || data.operations.some((o) => o.date <= prevEnd);
   const netWorthPrevCents = hasHistory ? netWorthAt(data, prevEnd, today).totalCents : null;
-  const salaryPending = data.transactions.find((t) => t.source === 'salary' && t.status === 'pending' && t.date <= today);
+  // com "Dúvida sobre o salário" aberta no mês, o atalho "Seu salário já caiu?" some: responder a dúvida vem primeiro
+  // (confirmar aqui registraria o recebimento e o crédito do banco contaria junto; versão 1.29.3)
+  const doubt = salaryDoubtMonths(data, settings, today);
+  const salaryPending = data.transactions.find((t) => t.source === 'salary' && t.status === 'pending' && t.date <= today && !doubt.has(t.recurrenceMonth ?? monthOf(t.date)));
   return {
     today,
     ym,

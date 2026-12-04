@@ -134,17 +134,49 @@ export const weakPayer = (src: { key: string; doc?: string }) => !src.doc && (sr
  * - "mesmo": as mesmas palavras do nome e nenhum CPF/CNPJ diferente;
  * - "parecido": divide alguma palavra do nome (ex.: "ACME COMERCIO" × "ACME") ou tem o mesmo nome com outro CNPJ;
  * - "outro": nada em comum.
+ *
+ * Com `suffixes` (regra da versão 1.29.3, só para créditos que chegaram depois da atualização): "SA", "S.A.", "S/A",
+ * "LTDA", "ME"… não diferenciam o nome. O nome sem o sufixo precisa ter duas palavras ou mais; com uma palavra só,
+ * só é "mesmo" se o CPF/CNPJ da descrição for igual ao confirmado. CPF/CNPJ diferente continua sendo "parecido".
  */
-export function payerMatch(src: { key: string; doc?: string }, description: string): 'mesmo' | 'parecido' | 'outro' {
+export function payerMatch(src: { key: string; doc?: string }, description: string, suffixes = false): 'mesmo' | 'parecido' | 'outro' {
   const key = salaryKey(description);
   if (!key) return 'outro';
   const doc = payerDoc(description);
   const docConflict = !!src.doc && !!doc && src.doc !== doc;
   if (key === src.key) return docConflict ? 'parecido' : 'mesmo';
   if (key.startsWith('frase:') || src.key.startsWith('frase:')) return 'outro';
+  if (suffixes && !docConflict) {
+    const core = coreWords(description);
+    const srcCore = src.key.split(' ').filter((w) => !SUFFIX.has(w)).sort();
+    if (core.length && core.join(' ') === srcCore.join(' ') && (core.length >= 2 || (!!src.doc && src.doc === doc))) return 'mesmo';
+  }
   const a = new Set(src.key.split(' ').filter((w) => w.length >= 3 && !SUFFIX.has(w)));
   return key.split(' ').some((w) => a.has(w)) ? 'parecido' : 'outro';
 }
+
+/** Palavras do nome sem os sufixos de empresa (SA, S.A., S/A, LTDA, ME…), em ordem alfabética (até 5). */
+function coreWords(description: string): string[] {
+  return words(description).filter((w) => !SUFFIX.has(w)).sort().slice(0, 5);
+}
+
+export type ExtraPayKind = '13' | 'ferias' | 'plr' | 'adiantamento' | 'rescisao';
+
+/**
+ * Crédito que a descrição diz ser 13º, férias, PLR, adiantamento ou rescisão (versão 1.29.3). Esses créditos nunca
+ * são associados sozinhos ao salário do mês. Lê a descrição original: "13/11" (data), "R$ 13,00" ou "2013" não contam.
+ */
+export function extraPayKind(description: string): ExtraPayKind | undefined {
+  const d = plain(description);
+  if (/(^|[^\d.,/-])13\s*(º|°|ª)/.test(d) || /(^|[^\d.,/-])13o(?![a-z\d])/.test(d) || /(^|[^\d.,/-])13\s*(sal|salario)(?![a-z])/.test(d) || /decimo\s*terceiro/.test(d) || /(^|[^a-z])dec\.?\s*terc/.test(d)) return '13';
+  if (/(^|[^a-z])ferias(?![a-z])/.test(d)) return 'ferias';
+  if (/(^|[^a-z])(plr|ppr)(?![a-z])/.test(d) || /participac[a-z]*\s+(nos\s+|nas\s+)?(lucros|resultados)/.test(d)) return 'plr';
+  if (/(^|[^a-z])(adiantamentos?|adiantam|adiant|adto)(?![a-z])/.test(d)) return 'adiantamento'; // "adiante" não conta
+  if (/(^|[^a-z])(rescis[a-z]*|trct)(?![a-z])/.test(d)) return 'rescisao';
+  return undefined;
+}
+
+export const EXTRA_PAY_LABEL: Record<ExtraPayKind, string> = { '13': '13º salário', ferias: 'férias', plr: 'PLR', adiantamento: 'adiantamento', rescisao: 'rescisão' };
 
 const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.floor((s.length - 1) / 2)] : 0; };
 const isBankIncome = (t: Transaction) => t.type === 'income' && t.source === 'import';
@@ -263,6 +295,14 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
   const sameAccount = (t: Transaction) => !src.accountId || t.accountId === src.accountId;
   const free = (t: Transaction) => isBankIncome(t) && sameAccount(t) && !linkedTx.has(t.id) && !undoneTx.has(t.id) && !notSalary.has(t.id);
   const undoneMonth = new Set((settings.salary.links ?? []).filter((l) => l.undoneAt).map((l) => l.month));
+  // regras da 1.29.3 (decisão D1 do dono): só para créditos com data a partir do dia em que a versão começou a valer
+  const rulesFrom = settings.salary.rulesFrom;
+  const fresh = (t: Transaction) => !!rulesFrom && t.date >= rulesFrom;
+  const match = (t: Transaction) => payerMatch(src, t.description, fresh(t));
+  const extra = (t: Transaction) => !!extraPayKind(t.description);
+  // 13º, férias, PLR, adiantamento ou rescisão (créditos novos) saem da comparação quando há outro crédito no mês:
+  // o salário é decidido sem eles, e eles continuam como receita normal
+  const setAside = (list: Transaction[]) => (list.some((t) => !extra(t)) ? list.filter((t) => !(extra(t) && fresh(t))) : list);
   // do início da recorrência (no máximo 6 meses atrás) até o mês que vem (salário que cai antes do dia)
   const from = rec.startMonth > addMonthsYM(monthOf(today), -6) ? rec.startMonth : addMonthsYM(monthOf(today), -6);
   for (const ym of monthRange(from, addMonthsYM(monthOf(today), 1))) {
@@ -272,10 +312,10 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
     if (expectedDate > addDays(today, SALARY_DAY_WINDOW)) continue;
     const inWindow = data.transactions.filter((t) => free(t) && Math.abs(diffDays(t.date, expectedDate)) <= SALARY_DAY_WINDOW);
     const isWithin = (t: Transaction) => Math.abs(t.amountCents - expected) <= expected * SALARY_TOLERANCE;
-    const near = inWindow.filter((t) => payerMatch(src, t.description) === 'mesmo');
+    const near = setAside(inWindow.filter((t) => match(t) === 'mesmo'));
     if (!near.length) {
       // descrição parecida (outro CNPJ, uma palavra a mais ou a menos) e valor na margem: só pergunta
-      const like = inWindow.filter((t) => payerMatch(src, t.description) === 'parecido' && isWithin(t));
+      const like = setAside(inWindow.filter((t) => match(t) === 'parecido' && isWithin(t)));
       if (like.length) out.questions.push({ kind: 'parecido', month: ym, txs: like.sort((a, b) => a.date.localeCompare(b.date)) });
       continue;
     }
@@ -286,8 +326,9 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
     if (!within.length) { out.questions.push({ kind: 'valor', month: ym, tx, expectedCents: expected }); continue; }
     // previsão já confirmada por você como recebida: seria salário em dobro → perguntar
     if (occ && occ.status === 'paid') { out.questions.push({ kind: 'dobro', month: ym, tx, manual: occ }); continue; }
-    // identificação fraca (uma palavra só, sem CPF/CNPJ) ou sem conta: nunca associa sozinho
-    if (weak) { out.questions.push({ kind: 'parecido', month: ym, txs: [tx] }); continue; }
+    // identificação fraca (uma palavra só, sem CPF/CNPJ), sem conta, ou crédito de 13º/férias/PLR/adiantamento/rescisão
+    // (qualquer data): nunca associa sozinho
+    if (weak || extra(tx)) { out.questions.push({ kind: 'parecido', month: ym, txs: [tx] }); continue; }
     out.link.push({ month: ym, tx, forecast: occ });
   }
   // reajuste: os dois últimos salários associados diferem mais de 10% do esperado, no mesmo sentido
@@ -302,6 +343,11 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
     }
   }
   return out;
+}
+
+/** Meses com alguma dúvida sobre o salário ainda sem resposta (para o Início não oferecer "Seu salário já caiu?"). */
+export function salaryDoubtMonths(data: AppData, settings: Settings, today: ISODate): Set<YearMonth> {
+  return new Set(reconcileSalary(data, settings, today).questions.flatMap((q) => ('month' in q ? [q.month] : [])));
 }
 
 /** Meses com salário que chegou pelo banco e está associado (para não criar a previsão nesses meses). */

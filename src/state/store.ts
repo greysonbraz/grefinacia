@@ -566,6 +566,9 @@ async function linkSalary(items: { month: string; tx: Transaction; how: 'auto' |
 
 /** Associa sozinho só o que não tem dúvida; reaponta a associação para o mesmo crédito importado de novo. */
 async function reconcileSalaryInner(): Promise<number> {
+  // primeira vez na 1.29.3 com salário pelo banco: guarda o dia em que as regras novas começam a valer
+  // (créditos com data anterior ficam como estavam; decisão D1 do dono)
+  if (state.settings.salary.bank && !state.settings.salary.rulesFrom) await updateSettings({ salary: { ...state.settings.salary, rulesFrom: state.today } });
   const r = reconcileSalary(state.data, state.settings, state.today);
   if (r.repoint.length) {
     const s = state.settings.salary;

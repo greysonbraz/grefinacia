@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Banknote, Info } from 'lucide-react';
 import { answerSalaryQuestion, confirmSalaryFromBank, dismissSalaryCandidate, linkSalaryManually, relinkSalary, stopBankSalary, toast, undoSalaryLink, useStore } from '../state/store';
-import { bankCreditsForPick, candidateFromTx, reconcileSalary, salaryCandidates, SALARY_SUGGEST_MIN_CENTS, salaryKey, weakPayer, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
+import { bankCreditsForPick, candidateFromTx, EXTRA_PAY_LABEL, extraPayKind, reconcileSalary, salaryCandidates, SALARY_SUGGEST_MIN_CENTS, salaryKey, weakPayer, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
 import type { SalaryLink, Transaction } from '../lib/types';
 import { centsToInput, formatBRL, parseMoney } from '../lib/money';
 import { addMonthsYM, capFirst, diffDays, formatDateBR, makeDate, monthLong, monthOf, monthShortYear } from '../lib/dates';
@@ -93,6 +93,13 @@ export function ConfirmSalarySheet({ c, onClose }: { c: SalaryCandidate; onClose
   );
 }
 
+/** Aviso quando a descrição fala em 13º, férias, PLR, adiantamento ou rescisão (o app nunca associa esses sozinho). */
+function ExtraPayHint({ txs }: { txs: Transaction[] }) {
+  const kinds = [...new Set(txs.map((t) => extraPayKind(t.description)).filter((k) => !!k))].map((k) => EXTRA_PAY_LABEL[k!]);
+  if (!kinds.length) return null;
+  return <div className="hint" style={{ marginTop: 8 }}>Atenção: a descrição fala em {kinds.join(', ')}. Normalmente isso não é o salário do mês. Só confirme se tiver certeza.</div>;
+}
+
 /** Uma dúvida por vez; nada é decidido sem a sua resposta. */
 export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; total: number; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
@@ -113,6 +120,7 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
           <span>{t.description}<br /><span className="hint">{formatDateBR(t.date)}</span></span><b className="num">{formatBRL(t.amountCents)}</b>
         </button>
       ))}
+      <ExtraPayHint txs={q.txs} />
       <div className="note">O outro crédito continua como receita normal.</div>
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('nenhum', 'Certo, nenhum é o salário')}>Nenhum é o salário</button></div>
     </Sheet>
@@ -120,12 +128,15 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
   if (q.kind === 'parecido') return (
     <Sheet title={`Salário de ${monthLong(q.month)}`} onClose={onClose}>
       {head}
-      <div className="hint">{q.txs.length > 1 ? 'Estes créditos têm' : 'Este crédito tem'} valor e dia de salário, mas a descrição não é igual à do pagador que você confirmou (ou ela é curta demais para ter certeza). O app não decide sozinho. É o salário deste mês?</div>
+      <div className="hint">{q.txs.every((t) => extraPayKind(t.description))
+        ? `${q.txs.length > 1 ? 'Estes créditos chegaram' : 'Este crédito chegou'} perto do dia do salário, mas a descrição fala em 13º, férias, PLR, adiantamento ou rescisão. O app nunca associa esse tipo de crédito sozinho. É o salário deste mês?`
+        : `${q.txs.length > 1 ? 'Estes créditos têm' : 'Este crédito tem'} valor e dia de salário, mas a descrição não é igual à do pagador que você confirmou (ou ela é curta demais para ter certeza). O app não decide sozinho. É o salário deste mês?`}</div>
       {q.txs.map((t) => (
         <button key={t.id} className="kv rowbtn" disabled={busy} onClick={() => void answer(t.id, 'Salário associado')} style={{ width: '100%' }}>
           <span>{t.description}<br /><span className="hint">{formatDateBR(t.date)} · toque se for o salário</span></span><b className="num">{formatBRL(t.amountCents)}</b>
         </button>
       ))}
+      <ExtraPayHint txs={q.txs} />
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('nenhum', 'Certo, não é o salário')}>Não é o salário</button></div>
     </Sheet>
   );
@@ -143,6 +154,7 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
       <div className="kv"><span>{q.tx.description}<br /><span className="hint">{formatDateBR(q.tx.date)}</span></span><b className="num">{formatBRL(q.tx.amountCents)}</b></div>
       <div className="kv"><span>Previsto</span><b className="num">{formatBRL(q.expectedCents)}</b></div>
       <div className="hint">O valor está bem diferente do previsto. Este crédito é o salário deste mês?</div>
+      <ExtraPayHint txs={[q.tx]} />
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('nao', 'Certo, não é o salário')}>Não é o salário</button><button className="btn" disabled={busy} onClick={() => void answer('sim', 'Salário associado')}>Sim, é o salário</button></div>
     </Sheet>
   );
@@ -152,6 +164,7 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
       <div className="kv"><span>Confirmado por você<br /><span className="hint">{formatDateBR(q.manual.paidDate ?? q.manual.date)}</span></span><b className="num">{formatBRL(q.manual.amountCents)}</b></div>
       <div className="kv"><span>Do banco: {q.tx.description}<br /><span className="hint">{formatDateBR(q.tx.date)}</span></span><b className="num">{formatBRL(q.tx.amountCents)}</b></div>
       <div className="hint">Do jeito que está, o salário conta duas vezes. É o mesmo dinheiro?</div>
+      <ExtraPayHint txs={[q.tx]} />
       <div className="note">"É o mesmo": fica o do banco e sai o que você confirmou (dá para desfazer). "São diferentes": os dois continuam.</div>
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('diferentes', 'Os dois créditos continuam')}>São diferentes</button><button className="btn" disabled={busy} onClick={() => void answer('mesmo', 'Salário contado uma vez só')}>É o mesmo</button></div>
     </Sheet>

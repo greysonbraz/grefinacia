@@ -74,6 +74,7 @@ export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
       notSalaryTxIds: Array.isArray(s.salary?.notSalaryTxIds) ? s.salary.notSalaryTxIds.filter((x) => typeof x === 'string').slice(-500) : [],
       keepBothMonths: Array.isArray(s.salary?.keepBothMonths) ? s.salary.keepBothMonths.filter((x) => typeof x === 'string').slice(-120) : [],
       ignoredRaiseCents: Number.isFinite(s.salary?.ignoredRaiseCents) && (s.salary?.ignoredRaiseCents ?? 0) > 0 ? s.salary!.ignoredRaiseCents : undefined,
+      rulesFrom: typeof s.salary?.rulesFrom === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.salary.rulesFrom) ? s.salary.rulesFrom : undefined,
     },
     notifications: { ...DEFAULT_SETTINGS.notifications, ...s.notifications, types: { ...DEFAULT_SETTINGS.notifications.types, ...s.notifications?.types } },
     api: { ...DEFAULT_SETTINGS.api, ...s.api },

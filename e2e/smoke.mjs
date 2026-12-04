@@ -323,6 +323,11 @@ try {
     ok(t.includes('Associar um crédito') && t.includes('de qualquer valor') && t.includes('R$ 3.900,00'), 'salário: escolha à mão lista os créditos do banco, sem valor mínimo');
     await shot('14-salario-escolher');
     await page.locator('.sheet').getByRole('button', { name: 'Fechar' }).click().catch(() => page.keyboard.press('Escape'));
+    // 1.29.3: sem dúvida aberta no mês, o atalho "Seu salário já caiu?" continua no Início
+    await tab('Início');
+    await page.waitForTimeout(300);
+    t = await text();
+    ok(t.includes('Seu salário já caiu?') && !t.includes('Dúvida sobre o salário'), 'salário: sem dúvida aberta, o Início oferece "Seu salário já caiu?"');
   }
 
   // Etapa 1a: cartão, compra parcelada, fatura em destaque, sem Pagar antes de fechar, excluir "todas", aviso de pagamento de fatura

@@ -480,6 +480,11 @@ export interface Settings {
     keepBothMonths?: string[];
     /** Reajuste sugerido que você recusou (valor em centavos). */
     ignoredRaiseCents?: Cents;
+    /**
+     * Dia em que a versão 1.29.3 começou a valer neste aparelho. As regras novas (SA/S.A./LTDA iguais; 13º, férias, PLR,
+     * adiantamento e rescisão à parte) só valem para créditos com data a partir daqui; os anteriores ficam como estavam.
+     */
+    rulesFrom?: ISODate;
   };
   budgets: Record<string, Cents>; // categoryId -> limite mensal
   notifications: NotificationPrefs;
