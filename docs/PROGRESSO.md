@@ -3,13 +3,14 @@
 **Checkpoint de 29/11/2026.** `main` em `a62c36d` (versão 1.29.0, PR nº 16 com a etapa 1a; antes PR nº 15 com a 1.28.0). Auditoria consolidada em [AUDITORIA.md](AUDITORIA.md). Ordem aprovada: 1a → 1b → 1c → A → B → C → D → E → F → G → H, uma etapa por vez. A etapa 1b é feita em partes (1b.1 salário, 1b.2 assinaturas, 1b.3 recargas, 1b.4 avisos), cada uma com relatório e autorização.
 
 **Versão 1.29.3 — complemento da 1b.1, em 7 partes aprovadas pelo dono em 03/12/2026 (D1–D5), cada uma com testes, commit, CI, APK e relatório (branch `claude/etapa-1b-previsao`; não está no `main`; a 1b.2 não foi iniciada):**
-- Parte 1 (04/12/2026) — segurança do salário:
+- Parte 1 (04/12/2026; **aprovada pelo dono em 07/12/2026 após teste do APK 1.29.3+788d9b6 no aparelho**) — segurança do salário:
   - "SA", "S.A.", "S/A", "LTDA", "ME", "EIRELI"… não diferenciam o pagador (`payerMatch(..., suffixes)`); nome de uma palavra só precisa do mesmo CNPJ; CPF/CNPJ diferente continua "parecido".
   - D1: a regra nova só vale para créditos com data a partir de `settings.salary.rulesFrom` (gravado uma vez, no primeiro uso da 1.29.3 com salário pelo banco). A dúvida de dezembro não muda sozinha.
   - Créditos com 13º, décimo terceiro, férias, PLR/PPR, adiantamento ou rescisão na descrição (`extraPayKind`, lendo a descrição original; "13/11" e "2013" não contam) nunca associam sozinhos, em qualquer data: viram pergunta, com aviso na tela da dúvida. Em créditos novos, se houver também o salário, ele é decidido sem eles e eles ficam como receita normal.
   - Início: "Seu salário já caiu?" não aparece no mês que tem "Dúvida sobre o salário" (`salaryDoubtMonths`), para não registrar recebimento em dobro.
   - Dados: só o campo opcional `settings.salary.rulesFrom` (validado em `mergeSettings`); IndexedDB v7 e backup 6 sem mudança. Nenhum lançamento, salário cadastrado ou pagamento é alterado.
   - Testes: 438 (25 novos em `tests/v1293-parte1.test.ts`; os 413 anteriores sem alteração).
+- Parte 2 autorizada em 07/12/2026 (em andamento).
 - Próximas partes (cada uma só com autorização): 2 aprender variações com confirmação (D2); 3 13º marcado à mão e fora do "Livre para gastar" por padrão (D3); 4 previsões futuras em Movimentações; 5 revisão das 8 faturas futuras (D4); 6 divergência da fatura de 07/12; 7 fechamento.
 
 **Parte 1b.1 — Salário (F3) concluída (29/11/2026, versão 1.29.1; revisão 1.29.2 em 30/11 após as verificações pedidas pelo dono; branch `claude/etapa-1b-previsao`, aguardando teste no aparelho e aprovação; não está no `main`):**
