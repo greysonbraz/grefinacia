@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Plus, Search, Repeat, CreditCard, FileUp, ArrowDownLeft, ArrowUpRight, ArrowLeftRight, ChevronDown, ChevronRight, SlidersHorizontal, X, ScanText, QrCode, TriangleAlert } from 'lucide-react';
 import { ImportStatement } from './Import';
 import { CardBills } from './CardBills';
+import { ThirteenthTxActions } from './SalaryBank';
 import { Agenda } from './Agenda';
 import { TransferForm } from './Settings';
 import { bankBillsFor, defaultAccountId, deleteRecurrence, deleteWithScope, ignoreTransfer, keepInvoicePayment, keepPrepaidBill, markPaid, remove, rollDay, saveTransaction, syncedCardIds, toast, undoInvoicePayment, updateSettings, upsert, useStore } from '../state/store';
@@ -553,6 +554,7 @@ function TxDetail({ id, onClose, onEdit, onOpen }: { id: string; onClose: () => 
           </div>
         </>
       )}
+      <ThirteenthTxActions tx={t} />
       <div className="btnrow">
         {t.status === 'pending' && !t.cardId && <button className="btn" onClick={async () => { await markPaid(t); toast(t.type === 'income' ? 'Marcado como recebido' : 'Marcado como pago'); }}>{t.type === 'income' ? 'Recebi' : 'Paguei'}</button>}
         <button className="btn ghost" onClick={() => onEdit(t)}>Editar</button>

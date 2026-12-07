@@ -3,13 +3,13 @@ import { autoPayDue, canPayInvoice, cardBills, undoablePayments } from '../domai
 import { deletionPlan, ignoredEntry, type DeleteScope } from '../domain/deletion';
 import { planCardMerge } from '../domain/cardmerge';
 import { useSyncExternalStore } from 'react';
-import type { AppData, Cents, CollectionName, CryptoOperation, ImportBatch, DividendEvent, HistoryPoint, MarketHistory, Operation, Settings, Transaction, Transfer, ISODate, Goal, IgnoredBankItem, SalaryLink, SalaryVariant } from '../lib/types';
+import type { AppData, Cents, CollectionName, CryptoOperation, ImportBatch, DividendEvent, HistoryPoint, MarketHistory, Operation, Settings, Transaction, Transfer, ISODate, Goal, IgnoredBankItem, SalaryLink, SalaryVariant, ThirteenthMark } from '../lib/types';
 import { DATA_KEYS, DEFAULT_SETTINGS, emptyData } from '../lib/defaults';
 import { todayISO, monthOf, nowISOTime, makeDate } from '../lib/dates';
 import { uid } from '../lib/ids';
 import * as db from '../db/db';
 import { materializeRecurrences, setCardMonthMode, transactionFromRecurrence } from '../domain/ledger';
-import { learnableVariant, linkedMonths, reconcileSalary, salaryKey, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
+import { learnableVariant, linkedMonths, reconcileSalary, salaryKey, thirteenthBlock, thirteenthIds, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
 import { notify } from '../services/haptics';
 import { makeSnapshot } from '../domain/networth';
 import { evaluateAlerts, planNotifications, salaryReceivedAlert, type ImmediateAlert } from '../domain/notifications';
@@ -527,9 +527,10 @@ async function linkSalary(items: { month: string; tx: Transaction; how: 'auto' |
   const busy = () => new Set((state.settings.salary.links ?? []).filter((l) => !l.undoneAt).flatMap((l) => [l.month, l.txId]));
   const ok = (list: typeof items) => {
     const b = busy();
+    const t13 = thirteenthIds(state.data, state.settings); // 13º marcado por você nunca vira salário (parte 3)
     const seen = new Set<string>();
     return list.filter((i) => {
-      if (b.has(i.month) || b.has(i.tx.id) || seen.has(i.month) || seen.has(i.tx.id) || !state.data.transactions.some((t) => t.id === i.tx.id)) return false;
+      if (b.has(i.month) || b.has(i.tx.id) || t13.has(i.tx.id) || seen.has(i.month) || seen.has(i.tx.id) || !state.data.transactions.some((t) => t.id === i.tx.id)) return false;
       seen.add(i.month).add(i.tx.id);
       return true;
     });
@@ -690,8 +691,55 @@ export function linkSalaryManually(month: string, txId: string): Promise<string 
     const active = (state.settings.salary.links ?? []).filter((l) => !l.undoneAt);
     if (active.some((l) => l.month === month)) return 'Este mês já tem um salário associado. Desfaça antes para escolher outro.';
     if (active.some((l) => l.txId === txId)) return 'Este crédito já está associado a outro mês.';
+    if (thirteenthIds(state.data, state.settings).has(txId)) return 'Este crédito está marcado como 13º. Desmarque antes (Planejar → Salário → 13º salário).';
     return (await linkSalary([{ month, tx, how: 'voce' }])) ? null : 'Não foi possível associar.';
   });
+}
+
+// ---------- 13º salário (1.29.3, parte 3, decisão D3) ----------
+// A marcação é sua e fica nas configurações: o lançamento do banco não muda, nenhum pagamento ou previsão é alterado.
+
+/** Marca um crédito do banco como 13º (1ª ou 2ª parcela). Cópia de segurança antes. */
+export function markThirteenth(txId: string, parcel: 1 | 2): Promise<string | null> {
+  return salaryOp(async () => {
+    const first = thirteenthBlock(state.data, state.settings, txId, parcel);
+    if (first) return first;
+    await db.createSafetyCopy('salario', state.data, state.settings);
+    const again = thirteenthBlock(state.data, state.settings, txId, parcel); // confere de novo depois da cópia
+    if (again) return again;
+    const tx = state.data.transactions.find((t) => t.id === txId)!;
+    const s = state.settings.salary;
+    const mark: ThirteenthMark = {
+      id: uid('13o'), txId, year: Number(tx.date.slice(0, 4)), parcel, amountCents: tx.amountCents, date: tx.date,
+      label: tx.description.slice(0, 60), at: new Date().toISOString(),
+      ...(tx.fitId ? { fitId: tx.fitId } : {}), ...(salaryKey(tx.description) ? { payerKey: salaryKey(tx.description) } : {}),
+    };
+    await updateSettings({ salary: { ...s, thirteenth: trimMarks([...(s.thirteenth ?? []), mark]) } });
+    return null;
+  });
+}
+
+/** Desmarca (fica no histórico como desmarcado). O crédito volta a ser uma receita comum. Cópia de segurança antes. */
+export function unmarkThirteenth(id: string): Promise<string | null> {
+  return salaryOp(async () => {
+    if (!(state.settings.salary.thirteenth ?? []).some((m) => m.id === id && !m.undoneAt)) return 'Marcação não encontrada.';
+    await db.createSafetyCopy('salario', state.data, state.settings);
+    const s = state.settings.salary;
+    const now = new Date().toISOString();
+    await updateSettings({ salary: { ...s, thirteenth: (s.thirteenth ?? []).map((m) => (m.id === id && !m.undoneAt ? { ...m, undoneAt: now } : m)) } });
+    return null;
+  });
+}
+
+/** D3: incluir (ou não) o 13º no "Livre para gastar". Só uma preferência de exibição; nenhum lançamento muda. */
+export function setThirteenthInFree(on: boolean): Promise<void> {
+  return salaryOp(() => updateSettings({ salary: { ...state.settings.salary, thirteenthInFree: on ? true : undefined } }));
+}
+
+/** Mantém todas as marcações ativas; do histórico de desmarcadas, só as mais recentes (no máximo 60 no total). */
+function trimMarks(list: ThirteenthMark[]): ThirteenthMark[] {
+  let extra = list.length - 60;
+  return list.filter((m) => (extra > 0 && m.undoneAt ? (extra--, false) : true));
 }
 
 // ---------- investimentos ----------

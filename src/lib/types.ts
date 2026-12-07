@@ -445,6 +445,24 @@ export interface SalaryVariant {
  * Associação de um crédito do banco com a previsão do salário de um mês. O crédito nunca é alterado: a previsão
  * daquele mês sai (e o mês é pulado na recorrência). Desfazer devolve a previsão; o crédito continua como estava.
  */
+/** Marcação manual de um crédito do banco como 13º salário (1.29.3, parte 3). */
+export interface ThirteenthMark {
+  id: string;
+  txId: string;
+  /** Para reencontrar o mesmo crédito se ele sair do app e voltar (mesma identificação do banco). */
+  fitId?: string;
+  payerKey?: string;
+  /** Ano do 13º (o ano da data do crédito). */
+  year: number;
+  parcel: 1 | 2;
+  amountCents: Cents;
+  date: ISODate;
+  label: string;
+  at: string;
+  /** Desmarcado por você (fica no histórico). */
+  undoneAt?: string;
+}
+
 export interface SalaryLink {
   month: string; // AAAA-MM do salário
   txId: string; // lançamento do banco (não é alterado)
@@ -509,6 +527,13 @@ export interface Settings {
      * adiantamento e rescisão à parte) só valem para créditos com data a partir daqui; os anteriores ficam como estavam.
      */
     rulesFrom?: ISODate;
+    /**
+     * 13º salário marcado por você (1.29.3, parte 3, decisão D3). O lançamento do banco não muda: a marcação fica aqui.
+     * Crédito marcado nunca vira salário (não entra em dúvida nem associação) e não conta duas vezes.
+     */
+    thirteenth?: ThirteenthMark[];
+    /** D3: o 13º fica fora do "Livre para gastar" por padrão; ligado por você, entra como receita do mês. */
+    thirteenthInFree?: boolean;
   };
   budgets: Record<string, Cents>; // categoryId -> limite mensal
   notifications: NotificationPrefs;

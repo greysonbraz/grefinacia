@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react';
 import { Banknote, Info } from 'lucide-react';
-import { answerSalaryQuestion, confirmSalaryFromBank, dismissSalaryCandidate, linkSalaryManually, relinkSalary, stopBankSalary, toast, undoSalaryLink, useStore } from '../state/store';
-import { bankCreditsForPick, candidateFromTx, EXTRA_PAY_LABEL, extraPayKind, learnableVariant, reconcileSalary, salaryCandidates, SALARY_SUGGEST_MIN_CENTS, salaryKey, weakPayer, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
-import type { SalaryLink, Transaction } from '../lib/types';
+import { answerSalaryQuestion, confirmSalaryFromBank, dismissSalaryCandidate, linkSalaryManually, markThirteenth, relinkSalary, setThirteenthInFree, stopBankSalary, toast, undoSalaryLink, unmarkThirteenth, useStore } from '../state/store';
+import { bankCreditsForPick, candidateFromTx, creditsFor13, EXTRA_PAY_LABEL, extraPayKind, learnableVariant, mentions13, reconcileSalary, salaryCandidates, SALARY_SUGGEST_MIN_CENTS, salaryKey, spendableView, thirteenthBlock, thirteenthByTx, weakPayer, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
+import type { SalaryLink, ThirteenthMark, Transaction } from '../lib/types';
 import { centsToInput, formatBRL, parseMoney } from '../lib/money';
 import { addMonthsYM, capFirst, diffDays, formatDateBR, makeDate, monthLong, monthOf, monthShortYear } from '../lib/dates';
-import { Field, MoneyInput, Note, Seg, Sheet } from './kit';
+import { Field, MoneyInput, Note, Seg, Sheet, SwitchRow } from './kit';
 
 /**
  * Salário pelo banco (Etapa 1b.1). Regras do dono: o app nunca decide sozinho que um crédito é salário; mostra a
@@ -111,6 +111,11 @@ function LearnNote({ txs }: { txs: Transaction[] }) {
 /** Uma dúvida por vez; nada é decidido sem a sua resposta. */
 export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; total: number; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
+  const [mark13, setMark13] = useState<Transaction[] | null>(null);
+  // "É o 13º?" (parte 3): a marcação é sua; Cancelar volta para a dúvida
+  if (mark13) return mark13.length === 1
+    ? <MarkThirteenthSheet tx={mark13[0]} onClose={() => setMark13(null)} onDone={onClose} />
+    : <Pick13Sheet credits={mark13} onClose={() => setMark13(null)} onDone={onClose} />;
   const answer = async (choice: string, msg: string) => {
     setBusy(true);
     await answerSalaryQuestion(q, choice);
@@ -129,6 +134,7 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
         </button>
       ))}
       <ExtraPayHint txs={q.txs} />
+      <ThirteenthOption txs={q.txs} onPick={setMark13} />
       <div className="note">O outro crédito continua como receita normal.</div>
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('nenhum', 'Certo, nenhum é o salário')}>Nenhum é o salário</button></div>
     </Sheet>
@@ -146,6 +152,7 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
       ))}
       <ExtraPayHint txs={q.txs} />
       <LearnNote txs={q.txs} />
+      <ThirteenthOption txs={q.txs} onPick={setMark13} />
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('nenhum', 'Certo, não é o salário')}>Não é o salário</button></div>
     </Sheet>
   );
@@ -174,6 +181,7 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
       <div className="kv"><span>Previsto</span><b className="num">{formatBRL(q.expectedCents)}</b></div>
       <div className="hint">O valor está bem diferente do previsto. Este crédito é o salário deste mês?</div>
       <ExtraPayHint txs={[q.tx]} />
+      <ThirteenthOption txs={[q.tx]} onPick={setMark13} />
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('nao', 'Certo, não é o salário')}>Não é o salário</button><button className="btn" disabled={busy} onClick={() => void answer('sim', 'Salário associado')}>Sim, é o salário</button></div>
     </Sheet>
   );
@@ -184,6 +192,7 @@ export function SalaryQuestionSheet({ q, total, onClose }: { q: SalaryQuestion; 
       <div className="kv"><span>Do banco: {q.tx.description}<br /><span className="hint">{formatDateBR(q.tx.date)}</span></span><b className="num">{formatBRL(q.tx.amountCents)}</b></div>
       <div className="hint">Do jeito que está, o salário conta duas vezes. É o mesmo dinheiro?</div>
       <ExtraPayHint txs={[q.tx]} />
+      <ThirteenthOption txs={[q.tx]} onPick={setMark13} />
       <div className="note">"É o mesmo": fica o do banco e sai o que você confirmou (dá para desfazer). "São diferentes": os dois continuam.</div>
       <div className="btnrow"><button className="btn ghost" disabled={busy} onClick={() => void answer('diferentes', 'Os dois créditos continuam')}>São diferentes</button><button className="btn" disabled={busy} onClick={() => void answer('mesmo', 'Salário contado uma vez só')}>É o mesmo</button></div>
     </Sheet>
@@ -343,5 +352,152 @@ function UndoSalarySheet({ link, onClose }: { link: SalaryLink; onClose: () => v
       <div className="note">O crédito do banco continua como está e passa a contar como outra receita. Este mês não é associado sozinho de novo (dá para "Associar de novo"). Antes, o app guarda uma cópia de segurança.</div>
       <div className="btnrow"><button className="btn ghost" onClick={onClose}>Cancelar</button><button className="btn danger" disabled={busy} onClick={() => void run()}>Desfazer</button></div>
     </Sheet>
+  );
+}
+
+// ============================ 13º SALÁRIO (1.29.3, parte 3, decisão D3) ============================
+
+const parcelLabel = (m: Pick<ThirteenthMark, 'parcel' | 'year'>) => `${m.parcel}ª parcela do 13º de ${m.year}`;
+
+/** "É o 13º?" dentro de uma dúvida do salário: troca a dúvida pela marcação do crédito escolhido por você. */
+function ThirteenthOption({ txs, onPick }: { txs: Transaction[]; onPick: (txs: Transaction[]) => void }) {
+  return <div className="btnrow"><button className="btn ghost sm" onClick={() => onPick(txs)}>{txs.length === 1 ? 'É o 13º? Marcar como 13º' : 'Um deles é o 13º? Marcar'}</button></div>;
+}
+
+/** Marcar um crédito do banco como 13º: você escolhe a parcela; nada é escolhido pelo valor ou pela data. */
+export function MarkThirteenthSheet({ tx, onClose, onDone }: { tx: Transaction; onClose: () => void; onDone?: () => void }) {
+  const data = useStore((s) => s.data);
+  const settings = useStore((s) => s.settings);
+  const [parcel, setParcel] = useState<'' | '1' | '2'>('');
+  const [busy, setBusy] = useState(false);
+  const year = Number(tx.date.slice(0, 4));
+  const block = (p: 1 | 2) => thirteenthBlock(data, settings, tx.id, p);
+  const both = [block(1), block(2)];
+  // bloqueio que não depende da parcela (crédito associado ao salário, já marcado, fora do app)
+  const hard = both[0] && both[0] === both[1] ? both[0] : null;
+  const chosen = parcel ? block(Number(parcel) as 1 | 2) : null;
+  const run = async () => {
+    if (!parcel) return;
+    setBusy(true);
+    const err = await markThirteenth(tx.id, Number(parcel) as 1 | 2);
+    setBusy(false);
+    if (err) return toast(err, 'err');
+    toast('Crédito marcado como 13º');
+    onClose();
+    onDone?.();
+  };
+  return (
+    <Sheet title="Marcar como 13º" onClose={onClose}>
+      <div className="kv"><span>{tx.description}<br /><span className="hint">{formatDateBR(tx.date)}</span></span><b className="num">{formatBRL(tx.amountCents)}</b></div>
+      {mentions13(tx) && <div className="hint" style={{ marginTop: 8 }}>A descrição fala em 13º. Confira no seu holerite ou no aviso do banco antes de marcar.</div>}
+      {hard ? <div className="alert warn" style={{ marginTop: 8 }}><div><div className="t">Não dá para marcar</div><div className="s">{hard}</div></div></div> : (
+        <>
+          <Field label={`Qual parcela do 13º de ${year}?`}><Seg value={parcel} onChange={setParcel} options={[['1', '1ª parcela'], ['2', '2ª parcela']]} /></Field>
+          {chosen && <div className="hint">{chosen}</div>}
+          <div className="note">O lançamento do banco não é alterado. Marcado como 13º, este crédito nunca é usado como salário (não entra em dúvidas nem associações) e fica fora do "Livre para gastar", a menos que você ligue a opção em Planejar → Salário. Ele continua no saldo e nas receitas. Antes, o app guarda uma cópia de segurança. Dá para desmarcar.</div>
+          <div className="btnrow"><button className="btn ghost" onClick={onClose}>Cancelar</button><button className="btn" disabled={busy || !parcel || !!chosen} onClick={() => void run()}>Marcar como 13º</button></div>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function Pick13Sheet({ credits, onClose, onDone }: { credits: Transaction[]; onClose: () => void; onDone?: () => void }) {
+  const [tx, setTx] = useState<Transaction | null>(null);
+  if (tx) return <MarkThirteenthSheet tx={tx} onClose={onClose} onDone={onDone} />;
+  return (
+    <Sheet title="Qual crédito é o 13º?" onClose={onClose}>
+      <div className="hint">Créditos do banco que não estão associados ao salário. O app não escolhe pelo valor nem pela data: a escolha é sua.</div>
+      {credits.map((t) => (
+        <button key={t.id} className="kv rowbtn" onClick={() => setTx(t)} style={{ width: '100%' }}>
+          <span>{t.description}<br /><span className="hint">{formatDateBR(t.date)}{mentions13(t) ? ' · a descrição fala em 13º' : ''}</span></span><b className="num">{formatBRL(t.amountCents)}</b>
+        </button>
+      ))}
+    </Sheet>
+  );
+}
+
+function UnmarkThirteenthSheet({ mark, onClose }: { mark: ThirteenthMark; onClose: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    const err = await unmarkThirteenth(mark.id);
+    setBusy(false);
+    if (err) return toast(err, 'err');
+    toast('Marcação de 13º desfeita');
+    onClose();
+  };
+  return (
+    <Sheet title="Desmarcar 13º" onClose={onClose}>
+      <div className="kv"><span>{mark.label}<br /><span className="hint">{formatDateBR(mark.date)} · {parcelLabel(mark)}</span></span><b className="num">{formatBRL(mark.amountCents)}</b></div>
+      <div className="note">O crédito volta a ser uma receita comum: entra no "Livre para gastar" como as outras receitas e pode voltar a ser considerado nas dúvidas do salário. O lançamento do banco não muda. Antes, o app guarda uma cópia de segurança.</div>
+      <div className="btnrow"><button className="btn ghost" onClick={onClose}>Cancelar</button><button className="btn danger" disabled={busy} onClick={() => void run()}>Desmarcar</button></div>
+    </Sheet>
+  );
+}
+
+/** Planejar → Salário → 13º salário: marcações, opção do "Livre para gastar" (D3) e marcar um crédito à mão. */
+export function ThirteenthCard() {
+  const data = useStore((s) => s.data);
+  const settings = useStore((s) => s.settings);
+  const today = useStore((s) => s.today);
+  const [pick, setPick] = useState(false);
+  const [unmark, setUnmark] = useState<ThirteenthMark | null>(null);
+  const credits = useMemo(() => creditsFor13(data, settings, today), [data, settings, today]);
+  const found = useMemo(() => new Map([...thirteenthByTx(data, settings)].map(([txId, m]) => [m.id, txId])), [data, settings]);
+  const spend = useMemo(() => spendableView(data, settings, monthOf(today), today), [data, settings, today]);
+  const marks = [...(settings.salary.thirteenth ?? [])].sort((a, b) => b.date.localeCompare(a.date) || b.at.localeCompare(a.at)).slice(0, 8);
+  const inFree = !!settings.salary.thirteenthInFree;
+  if (!marks.length && !credits.length) return null;
+  return (
+    <div className="card">
+      <h2>13º salário</h2>
+      <div className="hint">Marque à mão o crédito do banco que é o 13º. O lançamento não muda; o 13º não vira salário e não conta duas vezes.</div>
+      {marks.map((m) => {
+        const active = !m.undoneAt;
+        const lost = active && !found.has(m.id);
+        return (
+          <div className="kv" key={m.id}>
+            <span>{capFirst(parcelLabel(m))}{lost && <> <span className="badge warn">não está no app</span></>}<br /><span className="hint"><span className="num">{formatBRL(m.amountCents)}</span> em {formatDateBR(m.date)} · {m.label}{active ? '' : ' · desmarcado'}</span></span>
+            {active && <button className="btn ghost sm" onClick={() => setUnmark(m)}>Desmarcar</button>}
+          </div>
+        );
+      })}
+      <SwitchRow title="Incluir o 13º no Livre para gastar" sub={inFree ? 'O 13º do mês entra como receita do plano (guardar, investir e livre).' : 'Desligado: o 13º fica fora do Livre para gastar. Ele continua no saldo e nas receitas.'} on={inFree} onChange={async (v) => { await setThirteenthInFree(v); toast(v ? 'O 13º entra no Livre para gastar' : 'O 13º fica fora do Livre para gastar'); }} />
+      {spend.thirteenthCents > 0 && <div className="hint">{capFirst(monthLong(spend.ym))}: {formatBRL(spend.thirteenthCents)} de 13º {spend.thirteenthIncluded ? 'incluídos' : 'fora do Livre para gastar'}.</div>}
+      {credits.length > 0 && <div className="btnrow"><button className="btn ghost sm" onClick={() => setPick(true)}>Marcar um crédito como 13º</button></div>}
+      <Note>Em geral, a 1ª parcela do 13º é paga até 30/11 (ou junto com as férias) e a 2ª até 20/12, já com os descontos de INSS e IR, por isso costuma ser menor. O app não decide pelo valor nem pela data.</Note>
+      {pick && <Pick13Sheet credits={credits} onClose={() => setPick(false)} />}
+      {unmark && <UnmarkThirteenthSheet mark={unmark} onClose={() => setUnmark(null)} />}
+    </div>
+  );
+}
+
+/** Detalhe do lançamento: mostra a marcação e as ações de 13º para créditos do banco. */
+export function ThirteenthTxActions({ tx }: { tx: Transaction }) {
+  const data = useStore((s) => s.data);
+  const settings = useStore((s) => s.settings);
+  const [mark, setMark] = useState(false);
+  const [unmark, setUnmark] = useState<ThirteenthMark | null>(null);
+  if (tx.type !== 'income' || tx.source !== 'import') return null;
+  const m = thirteenthByTx(data, settings).get(tx.id);
+  const linked = (settings.salary.links ?? []).some((l) => !l.undoneAt && l.txId === tx.id);
+  if (!m && linked) return null; // é o salário associado: o 13º só depois de desfazer a associação
+  return (
+    <>
+      {m ? (
+        <div className="group">
+          <div className="kv"><span>13º salário<br /><span className="hint">fora do Livre para gastar {settings.salary.thirteenthInFree ? '(a opção de incluir está ligada)' : 'por padrão'}</span></span><b>{capFirst(parcelLabel(m))}</b></div>
+          <div className="btnrow"><button className="btn ghost sm" onClick={() => setUnmark(m)}>Desmarcar 13º</button></div>
+        </div>
+      ) : (
+        <>
+          {mentions13(tx) && <div className="hint" style={{ margin: '0 4px 8px' }}>A descrição fala em 13º. Se for, marque como 13º: ele não vira salário e fica fora do Livre para gastar.</div>}
+          <div className="btnrow"><button className="btn ghost sm" onClick={() => setMark(true)}>Marcar como 13º</button></div>
+        </>
+      )}
+      {mark && <MarkThirteenthSheet tx={tx} onClose={() => setMark(false)} />}
+      {unmark && <UnmarkThirteenthSheet mark={unmark} onClose={() => setUnmark(null)} />}
+    </>
   );
 }

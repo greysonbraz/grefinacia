@@ -1,7 +1,7 @@
 import { costMonth } from './ledger';
-import type { AppData, Cents, ISODate, SalaryLink, SalaryVariant, Settings, Transaction, YearMonth } from '../lib/types';
-import { addDays, addMonthsYM, daysInMonth, diffDays, makeDate, monthOf, monthRange } from '../lib/dates';
-import { mulCents } from '../lib/money';
+import type { AppData, Cents, ISODate, SalaryLink, SalaryVariant, Settings, ThirteenthMark, Transaction, YearMonth } from '../lib/types';
+import { addDays, addMonthsYM, daysInMonth, diffDays, formatDateBR, makeDate, monthLong, monthOf, monthRange } from '../lib/dates';
+import { formatBRL, mulCents } from '../lib/money';
 import { COMMITMENT_KINDS } from '../lib/categories';
 
 export interface SalaryPlan {
@@ -50,6 +50,10 @@ export interface SpendableView {
   perDayCents: Cents;
   daysLeft: number;
   fixedItems: { description: string; amountCents: Cents; status: 'paid' | 'pending' }[];
+  /** 13º marcado por você que caiu neste mês (parte 3, D3). */
+  thirteenthCents: Cents;
+  /** true quando você ligou "Incluir o 13º no Livre para gastar" e há 13º no mês. */
+  thirteenthIncluded: boolean;
 }
 
 const SALARY_KINDS = ['salario', 'hora_extra', 'adicional'];
@@ -58,9 +62,13 @@ export function spendableView(data: AppData, settings: Settings, ym: YearMonth, 
   const inMonth = data.transactions.filter((t) => costMonth(t) === ym);
   // salário do banco associado a este mês conta como recebido (o lançamento do banco não é alterado; Etapa 1b.1)
   const linkedIds = new Set((settings.salary.links ?? []).filter((l) => !l.undoneAt && l.month === ym).map((l) => l.txId));
-  const isSalary = (t: Transaction) => (SALARY_KINDS.includes(t.kind) && costMonth(t) === ym) || linkedIds.has(t.id);
+  // 13º marcado por você (parte 3, D3): nunca é salário e fica fora da receita do plano, a menos que você ligue a opção
+  const t13 = thirteenthIds(data, settings);
+  const isSalary = (t: Transaction) => !t13.has(t.id) && ((SALARY_KINDS.includes(t.kind) && costMonth(t) === ym) || linkedIds.has(t.id));
   const paidSalary = data.transactions.filter((t) => t.type === 'income' && t.status === 'paid' && isSalary(t)).reduce((s, t) => s + t.amountCents, 0);
-  const allIncome = inMonth.filter((t) => t.type === 'income').reduce((s, t) => s + t.amountCents, 0);
+  const allIncome = inMonth.filter((t) => t.type === 'income' && !t13.has(t.id)).reduce((s, t) => s + t.amountCents, 0);
+  const thirteenthCents = inMonth.filter((t) => t.type === 'income' && t.status === 'paid' && t13.has(t.id)).reduce((s, t) => s + t.amountCents, 0);
+  const thirteenthIncluded = !!settings.salary.thirteenthInFree && thirteenthCents > 0;
   let income = 0;
   let incomeSource: SpendableView['incomeSource'] = 'nenhum';
   if (paidSalary > 0) {
@@ -73,6 +81,7 @@ export function spendableView(data: AppData, settings: Settings, ym: YearMonth, 
     income = allIncome;
     incomeSource = 'lancado';
   }
+  if (thirteenthIncluded) income += thirteenthCents;
   const fixedTx = inMonth.filter((t) => t.type === 'expense' && COMMITMENT_KINDS.includes(t.kind));
   const fixed = fixedTx.reduce((s, t) => s + t.amountCents, 0);
   const plan = computeSalaryPlan(income, fixed, settings.salary.savePct, settings.salary.investPct);
@@ -81,7 +90,7 @@ export function spendableView(data: AppData, settings: Settings, ym: YearMonth, 
   const isCurrent = monthOf(today) === ym;
   const daysLeft = isCurrent ? daysInMonth(ym) - Number(today.slice(8, 10)) + 1 : 0;
   const perDay = remaining > 0 && daysLeft > 0 ? Math.floor(remaining / daysLeft) : 0;
-  return { ym, plan, incomeSource, variableSpentCents: variableSpent, remainingCents: remaining, perDayCents: perDay, daysLeft, fixedItems: fixedTx.map((t) => ({ description: t.description, amountCents: t.amountCents, status: t.status })) };
+  return { ym, plan, incomeSource, variableSpentCents: variableSpent, remainingCents: remaining, perDayCents: perDay, daysLeft, fixedItems: fixedTx.map((t) => ({ description: t.description, amountCents: t.amountCents, status: t.status })), thirteenthCents, thirteenthIncluded };
 }
 
 // ============================ SALÁRIO PELO BANCO (Etapa 1b.1) ============================
@@ -249,8 +258,9 @@ export function candidateFromTx(data: AppData, tx: Transaction): SalaryCandidate
 /** Créditos do banco dos últimos 120 dias, para você escolher o salário à mão (sem valor mínimo). */
 export function bankCreditsForPick(data: AppData, settings: Settings, today: ISODate): Transaction[] {
   const linked = new Set((settings.salary.links ?? []).filter((l) => !l.undoneAt).map((l) => l.txId));
+  const t13 = thirteenthIds(data, settings); // 13º marcado não é escolhido como salário
   const since = addDays(today, -120);
-  return data.transactions.filter((t) => isBankIncome(t) && t.date >= since && t.date <= today && !linked.has(t.id)).sort((a, b) => b.date.localeCompare(a.date) || b.amountCents - a.amountCents).slice(0, 60);
+  return data.transactions.filter((t) => isBankIncome(t) && t.date >= since && t.date <= today && !linked.has(t.id) && !t13.has(t.id)).sort((a, b) => b.date.localeCompare(a.date) || b.amountCents - a.amountCents).slice(0, 60);
 }
 
 /**
@@ -260,9 +270,10 @@ export function bankCreditsForPick(data: AppData, settings: Settings, today: ISO
 export function salaryCandidates(data: AppData, settings: Settings, today: ISODate): SalaryCandidate[] {
   const since = addDays(today, -150);
   const dismissed = new Set(settings.salary.dismissedKeys ?? []);
+  const t13 = thirteenthIds(data, settings);
   const groups = new Map<string, Transaction[]>();
   for (const t of data.transactions) {
-    if (!isBankIncome(t) || t.date < since || t.date > today || t.amountCents < SALARY_SUGGEST_MIN_CENTS) continue;
+    if (!isBankIncome(t) || t13.has(t.id) || t.date < since || t.date > today || t.amountCents < SALARY_SUGGEST_MIN_CENTS) continue;
     const key = salaryKey(t.description);
     if (!key || key.startsWith('frase:') || dismissed.has(key)) continue; // sem nome do pagador: só à mão
     const g = `${key}|${t.accountId ?? ''}`;
@@ -273,7 +284,10 @@ export function salaryCandidates(data: AppData, settings: Settings, today: ISODa
     const months = new Set(list.map((t) => monthOf(t.date))).size;
     const bankSaysSalary = list.some((t) => t.categoryId === 'salario' || t.kind === 'salario');
     if (months < 2 && !bankSaysSalary) continue;
-    const recent = [...list].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3);
+    // nome, valor e dia vêm dos créditos que não falam em 13º, férias, PLR, adiantamento ou rescisão, quando houver
+    // (parte 3: "13 SALARIO ALFA" tem a mesma identificação do pagador, mas não é o salário do mês)
+    const regular = list.filter((t) => !extraPayKind(t.description));
+    const recent = [...(regular.length ? regular : list)].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3);
     out.push({
       key: salaryKey(list[0].description),
       label: recent[0].description.slice(0, 60),
@@ -339,8 +353,9 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
   const undoneTx = new Set((settings.salary.links ?? []).filter((l) => l.undoneAt).map((l) => l.txId));
   const notSalary = new Set(settings.salary.notSalaryTxIds ?? []);
   const keepBoth = new Set(settings.salary.keepBothMonths ?? []);
+  const t13 = thirteenthIds(data, settings); // 13º marcado por você nunca vira salário nem pergunta (parte 3)
   const sameAccount = (t: Transaction) => !src.accountId || t.accountId === src.accountId;
-  const free = (t: Transaction) => isBankIncome(t) && sameAccount(t) && !linkedTx.has(t.id) && !undoneTx.has(t.id) && !notSalary.has(t.id);
+  const free = (t: Transaction) => isBankIncome(t) && sameAccount(t) && !linkedTx.has(t.id) && !undoneTx.has(t.id) && !notSalary.has(t.id) && !t13.has(t.id);
   const undoneMonth = new Set((settings.salary.links ?? []).filter((l) => l.undoneAt).map((l) => l.month));
   // regras da 1.29.3 (decisão D1 do dono): só para créditos com data a partir do dia em que a versão começou a valer
   const rulesFrom = settings.salary.rulesFrom;
@@ -402,3 +417,59 @@ export function salaryDoubtMonths(data: AppData, settings: Settings, today: ISOD
 
 /** Meses com salário que chegou pelo banco e está associado (para não criar a previsão nesses meses). */
 export const linkedMonths = (settings: Settings): YearMonth[] => activeLinks(settings).map((l) => l.month);
+
+// ============================ 13º SALÁRIO (1.29.3, parte 3, decisão D3) ============================
+// Regras do dono: a marcação é sempre sua (o app nunca classifica pelo valor nem pela data; só avisa quando a descrição
+// fala em 13º); o lançamento do banco não muda; crédito marcado nunca vira salário e não conta duas vezes; o 13º fica
+// fora do "Livre para gastar" por padrão, com opção para incluir.
+
+export const activeThirteenth = (settings: Settings): ThirteenthMark[] => (settings.salary.thirteenth ?? []).filter((m) => !m.undoneAt);
+
+/**
+ * Liga cada marcação ativa ao crédito no app: pelo id; se o crédito saiu e voltou (importação refeita), pela mesma
+ * identificação do banco, valor e data, e só quando há exatamente um crédito assim. Só leitura: nada é gravado.
+ */
+export function thirteenthByTx(data: AppData, settings: Settings): Map<string, ThirteenthMark> {
+  const out = new Map<string, ThirteenthMark>();
+  const marks = activeThirteenth(settings);
+  if (!marks.length) return out;
+  const byId = new Map(data.transactions.map((t) => [t.id, t]));
+  const lost: ThirteenthMark[] = [];
+  for (const m of marks) {
+    if (byId.has(m.txId)) out.set(m.txId, m);
+    else lost.push(m);
+  }
+  for (const m of lost) {
+    if (!m.fitId && !m.payerKey) continue;
+    const same = data.transactions.filter((t) => isBankIncome(t) && !out.has(t.id) && t.amountCents === m.amountCents && t.date === m.date && (m.fitId ? t.fitId === m.fitId : true) && (!m.payerKey || salaryKey(t.description) === m.payerKey));
+    if (same.length === 1) out.set(same[0].id, m);
+  }
+  return out;
+}
+export const thirteenthIds = (data: AppData, settings: Settings): Set<string> => new Set(thirteenthByTx(data, settings).keys());
+
+/** Créditos do banco dos últimos 400 dias que podem ser marcados como 13º (não associados ao salário, não marcados). */
+export function creditsFor13(data: AppData, settings: Settings, today: ISODate): Transaction[] {
+  const linked = new Set(activeLinks(settings).map((l) => l.txId));
+  const t13 = thirteenthIds(data, settings);
+  const since = addDays(today, -400);
+  return data.transactions.filter((t) => isBankIncome(t) && t.date >= since && t.date <= today && !linked.has(t.id) && !t13.has(t.id)).sort((a, b) => b.date.localeCompare(a.date) || b.amountCents - a.amountCents).slice(0, 80);
+}
+
+/** Por que este crédito não pode ser marcado como esta parcela do 13º (ou null se pode). */
+export function thirteenthBlock(data: AppData, settings: Settings, txId: string, parcel: 1 | 2): string | null {
+  const tx = data.transactions.find((t) => t.id === txId);
+  if (!tx) return 'O crédito não está mais no app.';
+  if (!isBankIncome(tx)) return 'Só créditos que vieram do banco podem ser marcados como 13º.';
+  const marked = thirteenthByTx(data, settings);
+  if (marked.has(tx.id)) return 'Este crédito já está marcado como 13º.';
+  const link = activeLinks(settings).find((l) => l.txId === tx.id);
+  if (link) return `Este crédito está associado ao salário de ${monthLong(link.month)}. Desfaça essa associação em Planejar → Salário antes de marcar como 13º.`;
+  const year = Number(tx.date.slice(0, 4));
+  const twin = activeThirteenth(settings).find((m) => m.year === year && m.parcel === parcel);
+  if (twin) return `A ${parcel}ª parcela do 13º de ${year} já está marcada (${formatBRL(twin.amountCents)} em ${formatDateBR(twin.date)}). Desmarque aquela antes.`;
+  return null;
+}
+
+/** A descrição fala em 13º? Só para mostrar uma dica; nunca marca sozinho. */
+export const mentions13 = (t: Transaction) => extraPayKind(t.description) === '13';

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { LoanCompare } from './Xray';
-import { SalaryBankCard } from './SalaryBank';
+import { SalaryBankCard, ThirteenthCard } from './SalaryBank';
 import { Plus, TriangleAlert, FileText, Sheet as SheetIco } from 'lucide-react';
 import { defaultAccountId, deleteGoal, moveGoal, remove, saveSalary, saveTransaction, toast, updateSettings, upsert, useStore } from '../state/store';
 import type { Challenge, Debt, DebtKind, Goal } from '../lib/types';
@@ -77,13 +77,14 @@ function Salario() {
         {dirty && <div className="btnrow"><button className="btn" onClick={async () => { const d = Math.min(Math.max(Number(day) || 1, 1), 31); await saveSalary(parseMoney(amount) ?? 0, d, save, invest, sal.accountId ?? defaultAccountId()); toast('Plano salarial salvo'); }}>Salvar plano</button></div>}
       </div>
       <SalaryBankCard />
+      <ThirteenthCard />
 
       {p.risk === 'deficit' && <div className="alert bad"><TriangleAlert size={20} /><div><div className="t">Risco de faltar dinheiro</div><div className="s">As despesas fixas ({formatBRL(p.fixedCents)}) passam da receita em {formatBRL(p.deficitCents)}. Não há valor para guardar ou investir neste mês: reduza compromissos ou renegocie parcelas.</div></div></div>}
       {p.risk === 'apertado' && <div className="alert warn"><TriangleAlert size={20} /><div><div className="t">Mês apertado</div><div className="s">Sobra pouco dinheiro livre. Uma divisão mais conservadora seria guardar {Math.min(save, 10)}% e investir {Math.min(invest, 5)}% até as despesas fixas baixarem.</div></div></div>}
 
       {p.risk !== 'sem_receita' ? (
         <div className="card">
-          <div className="cardhead"><div><h2>Divisão de {monthLong(v.ym)}</h2><div className="hint">Receita {v.incomeSource === 'recebido' ? 'recebida' : v.incomeSource === 'previsto' ? 'prevista' : 'lançada'}: <span className="num">{formatBRL(p.incomeCents)}</span></div></div></div>
+          <div className="cardhead"><div><h2>Divisão de {monthLong(v.ym)}</h2><div className="hint">Receita {v.incomeSource === 'recebido' ? 'recebida' : v.incomeSource === 'previsto' ? 'prevista' : 'lançada'}: <span className="num">{formatBRL(p.incomeCents)}</span>{v.thirteenthCents > 0 && <>{v.thirteenthIncluded ? ' (com ' : ' · 13º de '}<span className="num">{formatBRL(v.thirteenthCents)}</span>{v.thirteenthIncluded ? ' de 13º)' : ' fora do Livre para gastar'}</>}</div></div></div>
           {total > 0 && <div className="comp" style={{ height: 14 }}>{parts.map((x) => (<i key={x.label} style={{ width: (x.cents / total) * 100 + '%', background: x.color }} />))}</div>}
           {parts.map((x) => (<div className="kv" key={x.label}><span><i className="dot" style={{ background: x.color }} />{x.label}</span><b className="num">{formatBRL(x.cents)}</b></div>))}
           <div className="grid2" style={{ marginTop: 14, marginBottom: 0 }}>

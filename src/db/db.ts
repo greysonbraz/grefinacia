@@ -1,5 +1,5 @@
 import { openDB, type IDBPDatabase } from 'idb';
-import type { AppData, CollectionName, SalaryLink, SalaryVariant, Settings } from '../lib/types';
+import type { AppData, CollectionName, SalaryLink, SalaryVariant, Settings, ThirteenthMark } from '../lib/types';
 import { DATA_KEYS, DEFAULT_SETTINGS, emptyData } from '../lib/defaults';
 import { withoutSecrets } from '../lib/secretFields';
 
@@ -72,6 +72,23 @@ function cleanLink(l: SalaryLink): SalaryLink {
   return out;
 }
 
+/** Marcações do 13º (1.29.3, parte 3): só entradas completas; campos opcionais inválidos são descartados. */
+function cleanThirteenth(list: unknown): ThirteenthMark[] | undefined {
+  if (!Array.isArray(list)) return undefined;
+  const str = (v: unknown) => typeof v === 'string' && v !== '';
+  const ok = list.filter((m): m is ThirteenthMark => {
+    if (!m || typeof m !== 'object') return false;
+    const x = m as Record<string, unknown>;
+    return str(x.id) && str(x.txId) && str(x.at) && typeof x.label === 'string' && (x.parcel === 1 || x.parcel === 2)
+      && Number.isInteger(x.year) && Number.isFinite(x.amountCents) && typeof x.date === 'string' && ISO_DAY.test(x.date);
+  });
+  return ok.map((m) => {
+    const out = { ...m };
+    for (const k of ['fitId', 'payerKey', 'undoneAt'] as const) if (out[k] !== undefined && (typeof out[k] !== 'string' || !out[k])) delete out[k];
+    return out;
+  }).slice(-60);
+}
+
 /** Completa configurações salvas (ou vindas de um backup antigo) com os padrões do que ainda não existia. */
 export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
   const s = saved ?? {};
@@ -89,6 +106,8 @@ export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
       keepBothMonths: Array.isArray(s.salary?.keepBothMonths) ? s.salary.keepBothMonths.filter((x) => typeof x === 'string').slice(-120) : [],
       ignoredRaiseCents: Number.isFinite(s.salary?.ignoredRaiseCents) && (s.salary?.ignoredRaiseCents ?? 0) > 0 ? s.salary!.ignoredRaiseCents : undefined,
       rulesFrom: typeof s.salary?.rulesFrom === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.salary.rulesFrom) ? s.salary.rulesFrom : undefined,
+      thirteenth: cleanThirteenth(s.salary?.thirteenth),
+      thirteenthInFree: s.salary?.thirteenthInFree === true ? true : undefined,
     },
     notifications: { ...DEFAULT_SETTINGS.notifications, ...s.notifications, types: { ...DEFAULT_SETTINGS.notifications.types, ...s.notifications?.types } },
     api: { ...DEFAULT_SETTINGS.api, ...s.api },
