@@ -17,7 +17,7 @@
   - Dados: só campos opcionais novos (`bank.variants`, `SalaryLink.learnedVariant/viaVariant/reviewAt/keptAt`), validados em `mergeSettings`; IndexedDB v7 e backup 6 sem mudança. Nenhum lançamento do banco, salário cadastrado ou pagamento é alterado.
   - Testes: 454 (16 novos em `tests/v1293-parte2.test.ts`, incluindo um fluxo de dezembro a março com a data controlada); navegação automática com 5 checagens novas (data simulada no navegador).
   - Manutenção junto: `dompurify` 3.4.17 → 3.5.1 (dependência opcional do `jspdf`, dentro da faixa aceita) por um alerta alto novo; só o `package-lock.json` mudou.
-- Parte 3 (07/12/2026; autorizada em 07/12, aguardando avaliação do dono) — 13º salário marcado à mão (decisão D3):
+- Parte 3 (07/12/2026; **aprovada pelo dono após teste do APK 1.29.3+1987b60**) — 13º salário marcado à mão (decisão D3):
   - Você marca um crédito do banco como "13º — 1ª parcela" ou "13º — 2ª parcela": no detalhe do lançamento ("Marcar como 13º"), em Planejar → Salário → "13º salário" ("Marcar um crédito como 13º") ou dentro da "Dúvida sobre o salário" ("É o 13º?"). A parcela nunca vem escolhida: o app não classifica pelo valor nem pela data; quando a descrição fala em 13º, só mostra uma dica.
   - A marcação fica em `settings.salary.thirteenth` (ano = ano da data do crédito; uma 1ª e uma 2ª parcela por ano). O lançamento do banco, as previsões, os pagamentos e o salário cadastrado não mudam. Cópia de segurança antes de marcar e de desmarcar; desmarcar deixa no histórico (`undoneAt`).
   - Crédito marcado nunca vira salário: sai da conferência automática, das dúvidas, da sugestão "Este crédito é o seu salário?" e da escolha à mão; associar à mão é recusado. Não dá para marcar o crédito que está associado ao salário (desfazer a associação antes). Se o crédito sair do app e voltar com a mesma identificação do banco, continua marcado (só quando há exatamente um igual).
@@ -25,7 +25,8 @@
   - Correção junto: a sugestão "Este crédito é o seu salário?" tirava o nome do pagador do crédito mais recente, que podia ser o "13 SALARIO…" (a identificação ignora "13" e "salário"). Agora nome, valor e dia vêm dos créditos que não falam em 13º/férias/PLR/adiantamento/rescisão, quando houver. Nada é marcado nem descartado sozinho; o que já foi confirmado não muda.
   - Dados: só campos opcionais novos (`thirteenth`, `thirteenthInFree`), validados em `mergeSettings`; IndexedDB v7 e backup 6 sem mudança; backups antigos continuam válidos.
   - Testes: 470 (16 novos em `tests/v1293-parte3.test.ts`, incluindo um fluxo de dezembro com a data controlada; 15 mutações das regras, todas pegas); navegação automática com 16 checagens novas.
-- Próximas partes (cada uma só com autorização): 4 previsões futuras em Movimentações; 5 revisão das 8 faturas futuras (D4); 6 divergência da fatura de 07/12; 7 fechamento.
+- Parte 4 (previsões só para leitura em Movimentações): **autorizada pelo dono**, em andamento.
+- Próximas partes (cada uma só com autorização): 5 revisão das 8 faturas futuras (D4); 6 divergência da fatura de 07/12; 7 fechamento.
 
 **Parte 1b.1 — Salário (F3) concluída (29/11/2026, versão 1.29.1; revisão 1.29.2 em 30/11 após as verificações pedidas pelo dono; branch `claude/etapa-1b-previsao`, aguardando teste no aparelho e aprovação; não está no `main`):**
 - 1.29.2 — verificação 3: a sugestão automática continua só a partir de R$ 300, mas "Escolher o crédito do salário à mão" / "Associar um crédito à mão" (Planejar → Salário) lista qualquer crédito do banco dos últimos 120 dias, de qualquer valor; descrição sem nome do pagador ("CRED SALARIO") só à mão e com pergunta todo mês.
