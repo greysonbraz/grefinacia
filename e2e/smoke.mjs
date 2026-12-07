@@ -519,6 +519,74 @@ try {
   await tab('Início');
   await shot('99-inicio-360');
 } catch (e) { errors.push('EXCEPTION ' + e.message); await shot('erro'); }
+
+// 1.29.3, parte 2 (D2): variação da descrição aprendida só com a sua confirmação; desfazer quem ensinou apaga a variação
+// e deixa as associações que dependeram dela como "Precisa revisar" (nada é desfeito sozinho). Navegador separado, com a
+// data simulada (dezembro → janeiro) e dados fictícios.
+try {
+  const ctx2 = await browser.newContext({ viewport: { width: 412, height: 915 }, deviceScaleFactor: 1, locale: 'pt-BR', timezoneId: 'America/Sao_Paulo' });
+  let p2;
+  const open2 = async (iso) => {
+    if (p2) await p2.close();
+    p2 = await ctx2.newPage();
+    p2.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message));
+    await p2.clock.setFixedTime(new Date(iso));
+    await p2.goto('http://localhost:4173/');
+  };
+  const tab2 = (n) => p2.getByRole('navigation', { name: 'Principal' }).getByRole('button', { name: n, exact: true }).click();
+  const text2 = async () => (await p2.locator('body').innerText()).replace(/ /g, ' ');
+  const card2 = () => p2.locator('.card', { hasText: 'Salário pelo banco' });
+  const salaryTab = async () => { await tab2('Planejamento'); await p2.locator('.seg button', { hasText: 'Salário' }).first().click(); await p2.waitForTimeout(400); };
+  const import2 = async (csv) => {
+    await tab2('Movimentações');
+    await p2.getByRole('button', { name: 'Importar extrato' }).click();
+    await p2.waitForTimeout(400);
+    await p2.locator('input[type=file]').setInputFiles({ name: 'v.csv', mimeType: 'text/csv', buffer: Buffer.from('Data;Histórico;Descrição;Valor\n' + csv, 'utf8') });
+    await p2.waitForTimeout(500);
+    // o importador deixa desmarcado o crédito que parece a previsão "Salário" do mesmo dia: marcar à mão
+    for (const cb of await p2.locator('.improw input[type=checkbox]').all()) if (!(await cb.isChecked())) await cb.check();
+    await p2.getByRole('button', { name: /^Importar \d+ lançamentos?$/ }).click();
+    await p2.waitForTimeout(600);
+    await p2.getByRole('button', { name: 'Voltar', exact: true }).click();
+  };
+  await open2('2026-12-07T15:00:00-03:00');
+  await p2.waitForSelector('.logomark');
+  await p2.fill('input[name=saldo]', '1.000,00');
+  await p2.getByRole('button', { name: 'Continuar' }).click();
+  await p2.getByText('Agora não, entrar sem PIN').click();
+  await p2.waitForSelector('nav.nav');
+  await import2('05/10/2026;Pix recebido;Salario ALFA ALIMENTOS S.A.;3.900,00\n05/11/2026;Pix recebido;Salario ALFA ALIMENTOS S.A.;3.900,00\n05/12/2026;Pix recebido;ALFA ALIMENT;3.900,00\n');
+  await tab2('Início');
+  await p2.getByText('Este crédito é o seu salário?').click();
+  await p2.fill('input[name=dia-banco]', '5');
+  await p2.locator('.sheet').getByRole('button', { name: 'Sim, é meu salário' }).click();
+  await p2.waitForTimeout(900);
+  await p2.getByText('Dúvida sobre o salário').click();
+  await p2.waitForTimeout(300);
+  ok((await text2()).includes('o app aprende esta descrição como o mesmo pagador'), 'variação: a dúvida avisa que confirmar ensina a descrição');
+  await p2.locator('.sheet .rowbtn', { hasText: 'ALIMENT' }).first().click();
+  await p2.waitForTimeout(900);
+  await salaryTab();
+  ok((await card2().innerText()).includes('Descrição aprendida'), 'variação: aprendida só depois da sua confirmação');
+  await open2('2027-01-06T15:00:00-03:00');
+  await p2.waitForSelector('nav.nav');
+  await import2('05/01/2027;Pix recebido;ALFA ALIMENT;3.900,00\n');
+  await open2('2027-01-06T15:10:00-03:00'); // a conferência do salário roda ao abrir o app (e após a sincronização com o banco)
+  await p2.waitForSelector('nav.nav');
+  await salaryTab();
+  ok((await card2().innerText()).includes('automática (descrição aprendida)'), 'variação: o mês seguinte associa sozinho pela descrição aprendida');
+  await card2().locator('.kv', { hasText: 'Dezembro' }).getByRole('button', { name: 'Desfazer' }).click();
+  await p2.locator('.sheet').getByRole('button', { name: 'Desfazer' }).click();
+  await p2.waitForTimeout(900);
+  let c2 = await card2().innerText();
+  ok(c2.includes('Precisa revisar') && !c2.includes('Descrição aprendida'), 'variação: desfazer quem ensinou apaga a descrição e marca o mês seguinte "Precisa revisar" sem desfazer');
+  await card2().getByRole('button', { name: 'Revisar' }).click();
+  await p2.locator('.sheet').getByRole('button', { name: 'Manter' }).click();
+  await p2.waitForTimeout(900);
+  c2 = await card2().innerText();
+  ok(!c2.includes('Precisa revisar') && c2.includes('revisada: mantida por você') && !c2.includes('Descrição aprendida'), 'variação: "Manter" fica com a associação e não recria a descrição');
+  await ctx2.close();
+} catch (e) { errors.push('EXCEPTION (variação) ' + e.message); }
 console.log('\nERROS:', errors.length ? errors : 'nenhum');
 await browser.close(); srv.kill();
 process.exit(errors.length ? 1 : 0);

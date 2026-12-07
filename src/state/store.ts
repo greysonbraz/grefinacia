@@ -3,13 +3,13 @@ import { autoPayDue, canPayInvoice, cardBills, undoablePayments } from '../domai
 import { deletionPlan, ignoredEntry, type DeleteScope } from '../domain/deletion';
 import { planCardMerge } from '../domain/cardmerge';
 import { useSyncExternalStore } from 'react';
-import type { AppData, Cents, CollectionName, CryptoOperation, ImportBatch, DividendEvent, HistoryPoint, MarketHistory, Operation, Settings, Transaction, Transfer, ISODate, Goal, IgnoredBankItem, SalaryLink } from '../lib/types';
+import type { AppData, Cents, CollectionName, CryptoOperation, ImportBatch, DividendEvent, HistoryPoint, MarketHistory, Operation, Settings, Transaction, Transfer, ISODate, Goal, IgnoredBankItem, SalaryLink, SalaryVariant } from '../lib/types';
 import { DATA_KEYS, DEFAULT_SETTINGS, emptyData } from '../lib/defaults';
 import { todayISO, monthOf, nowISOTime, makeDate } from '../lib/dates';
 import { uid } from '../lib/ids';
 import * as db from '../db/db';
 import { materializeRecurrences, setCardMonthMode, transactionFromRecurrence } from '../domain/ledger';
-import { linkedMonths, reconcileSalary, salaryKey, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
+import { learnableVariant, linkedMonths, reconcileSalary, salaryKey, type SalaryCandidate, type SalaryQuestion } from '../domain/salary';
 import { notify } from '../services/haptics';
 import { makeSnapshot } from '../domain/networth';
 import { evaluateAlerts, planNotifications, salaryReceivedAlert, type ImmediateAlert } from '../domain/notifications';
@@ -523,7 +523,7 @@ export function stopBankSalary(): Promise<void> {
  * e o mês é pulado na recorrência. O lançamento do banco não é tocado. Cópia de segurança antes.
  * Recusa mês que já tem salário associado e crédito já associado (nunca dois salários no mesmo mês).
  */
-async function linkSalary(items: { month: string; tx: Transaction; how: 'auto' | 'voce' }[]): Promise<number> {
+async function linkSalary(items: { month: string; tx: Transaction; how: 'auto' | 'voce'; via?: string }[]): Promise<number> {
   const busy = () => new Set((state.settings.salary.links ?? []).filter((l) => !l.undoneAt).flatMap((l) => [l.month, l.txId]));
   const ok = (list: typeof items) => {
     const b = busy();
@@ -541,19 +541,28 @@ async function linkSalary(items: { month: string; tx: Transaction; how: 'auto' |
   if (!rec || !items.length) return 0;
   const at = new Date().toISOString();
   const drop: string[] = [];
-  const links: SalaryLink[] = items.map(({ month, tx, how }) => {
+  // parte 2 (D2): confirmação sua de um crédito do mesmo pagador com descrição diferente ensina a variação
+  const learned: SalaryVariant[] = [];
+  const links: SalaryLink[] = items.map(({ month, tx, how, via }) => {
     // todas as previsões do mês saem (se por algum motivo houver mais de uma, nenhuma fica contando)
     const occs = state.data.transactions.filter((t) => t.recurrenceId === rec.id && t.recurrenceMonth === month);
     drop.push(...occs.map((o) => o.id));
     const occ = occs.find((o) => o.status === 'paid') ?? occs[0];
+    const key = how === 'voce' ? learnableVariant(state.settings, tx) : undefined;
+    const variant = key && !learned.some((v) => v.key === key) ? { id: uid('var'), key, label: tx.description.slice(0, 60), month, txId: tx.id, from: state.today, at } : undefined;
+    if (variant) learned.push(variant);
     return {
       month, txId: tx.id, amountCents: tx.amountCents, date: tx.date, forecastCents: occ?.amountCents ?? rec.amountCents, how, at,
       fitId: tx.fitId, payerKey: salaryKey(tx.description),
       restore: occ ? { id: occ.id, status: occ.status, date: occ.date, paidDate: occ.paidDate, accountId: occ.accountId, amountCents: occ.amountCents } : undefined,
+      ...(variant ? { learnedVariant: variant.id } : {}),
+      ...(how === 'auto' && via ? { viaVariant: via } : {}),
     };
   });
   // ordem segura: primeiro o histórico (marca o mês como associado), depois o pulo do mês, por último a previsão sai
-  await updateSettings({ salary: { ...state.settings.salary, links: [...(state.settings.salary.links ?? []), ...links].slice(-240) } });
+  const s0 = state.settings.salary;
+  const bank = learned.length && s0.bank ? { ...s0.bank, variants: [...(s0.bank.variants ?? []), ...learned].slice(-50) } : s0.bank;
+  await updateSettings({ salary: { ...s0, bank, links: [...(s0.links ?? []), ...links].slice(-240) } });
   await upsert('recurrences', { ...rec, skipMonths: [...new Set([...(rec.skipMonths ?? []), ...items.map((i) => i.month)])] });
   if (drop.length) await remove('transactions', drop);
   const last = links[links.length - 1];
@@ -575,7 +584,7 @@ async function reconcileSalaryInner(): Promise<number> {
     await updateSettings({ salary: { ...s, links: (s.links ?? []).map((l) => { const p = !l.undoneAt && r.repoint.find((x) => x.month === l.month && x.from === l.txId); return p ? { ...l, txId: p.to } : l; }) } });
   }
   if (!r.link.length) return 0;
-  return linkSalary(r.link.map((l) => ({ month: l.month, tx: l.tx, how: 'auto' as const })));
+  return linkSalary(r.link.map((l) => ({ month: l.month, tx: l.tx, how: 'auto' as const, via: l.via })));
 }
 export async function reconcileSalaryNow(): Promise<number> {
   if (salaryRunning) return 0; // uma operação de salário está em andamento e confere no fim
@@ -605,6 +614,9 @@ export function answerSalaryQuestion(q: SalaryQuestion, choice: string): Promise
       } else await updateSettings({ salary: { ...s, ignoredRaiseCents: q.newCents } });
     } else if (q.kind === 'sumiu' && choice === 'devolver') {
       await undoSalaryInner(q.month);
+    } else if (q.kind === 'revisar') {
+      if (choice === 'desfazer') await undoSalaryInner(q.month);
+      else if (choice === 'manter') await keepSalaryInner(q.month);
     }
   });
 }
@@ -621,7 +633,17 @@ async function undoSalaryInner(month: string): Promise<string | null> {
   if (!link) return 'Associação não encontrada.';
   await db.createSafetyCopy('salario', state.data, state.settings);
   const s = state.settings.salary;
-  await updateSettings({ salary: { ...s, links: (s.links ?? []).map((l) => (l.month === month && !l.undoneAt ? { ...l, undoneAt: new Date().toISOString() } : l)) } });
+  const now = new Date().toISOString();
+  // parte 2 (D2): desfazer a associação que ensinou uma variação apaga a variação; as associações automáticas que
+  // dependeram dela ficam "Precisa revisar" (nenhuma é desfeita sozinha; o histórico fica)
+  const taught = link.learnedVariant;
+  const bank = taught && s.bank?.variants ? { ...s.bank, variants: s.bank.variants.filter((v) => v.id !== taught) } : s.bank;
+  const links = (s.links ?? []).map((l) => {
+    if (l.month === month && !l.undoneAt) return { ...l, undoneAt: now };
+    if (taught && !l.undoneAt && l.viaVariant === taught) return { ...l, reviewAt: now, keptAt: undefined };
+    return l;
+  });
+  await updateSettings({ salary: { ...s, bank, links } });
   const rec = salaryRec();
   if (!rec) return null;
   // ordem segura: primeiro a previsão volta (com o mês ainda pulado), depois o mês deixa de ser pulado;
@@ -634,6 +656,23 @@ async function undoSalaryInner(month: string): Promise<string | null> {
   const cur = salaryRec() ?? rec;
   await upsert('recurrences', { ...cur, skipMonths: (cur.skipMonths ?? []).filter((m) => m !== month) });
   await rollDay();
+  return null;
+}
+
+/**
+ * "Manter" numa associação que precisa de revisão (D2): a associação e o histórico ficam; a variação apagada não volta,
+ * então nos próximos meses a mesma descrição volta a perguntar. Nada é desfeito. Cópia de segurança antes.
+ */
+export function keepSalaryLink(month: string): Promise<string | null> {
+  return salaryOp(() => keepSalaryInner(month));
+}
+async function keepSalaryInner(month: string): Promise<string | null> {
+  const link = (state.settings.salary.links ?? []).find((l) => l.month === month && !l.undoneAt && l.reviewAt && !l.keptAt);
+  if (!link) return 'Nada para revisar neste mês.';
+  await db.createSafetyCopy('salario', state.data, state.settings);
+  const s = state.settings.salary;
+  const now = new Date().toISOString();
+  await updateSettings({ salary: { ...s, links: (s.links ?? []).map((l) => (l === link || (l.month === month && !l.undoneAt && l.at === link.at) ? { ...l, keptAt: now } : l)) } });
   return null;
 }
 

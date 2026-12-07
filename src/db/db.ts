@@ -1,5 +1,5 @@
 import { openDB, type IDBPDatabase } from 'idb';
-import type { AppData, CollectionName, Settings } from '../lib/types';
+import type { AppData, CollectionName, SalaryLink, SalaryVariant, Settings } from '../lib/types';
 import { DATA_KEYS, DEFAULT_SETTINGS, emptyData } from '../lib/defaults';
 import { withoutSecrets } from '../lib/secretFields';
 
@@ -58,6 +58,20 @@ export async function closeDB(): Promise<void> {
   upgradedFrom = null;
 }
 
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+/** Variações aprendidas do pagador do salário (1.29.3, parte 2): só entradas completas, no máximo 50. */
+function cleanVariants(list: unknown): SalaryVariant[] | undefined {
+  if (!Array.isArray(list)) return undefined;
+  const ok = list.filter((v): v is SalaryVariant => !!v && typeof v === 'object' && ['id', 'key', 'label', 'month', 'txId', 'at'].every((k) => typeof (v as Record<string, unknown>)[k] === 'string' && (v as Record<string, string>)[k] !== '') && typeof (v as SalaryVariant).from === 'string' && ISO_DAY.test((v as SalaryVariant).from));
+  return ok.slice(-50);
+}
+/** Campos opcionais da associação do salário (1.29.3, parte 2): valor que não é texto é descartado. */
+function cleanLink(l: SalaryLink): SalaryLink {
+  const out = { ...l };
+  for (const k of ['learnedVariant', 'viaVariant', 'reviewAt', 'keptAt'] as const) if (out[k] !== undefined && (typeof out[k] !== 'string' || !out[k])) delete out[k];
+  return out;
+}
+
 /** Completa configurações salvas (ou vindas de um backup antigo) com os padrões do que ainda não existia. */
 export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
   const s = saved ?? {};
@@ -68,9 +82,9 @@ export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
     salary: {
       ...DEFAULT_SETTINGS.salary,
       ...s.salary,
-      bank: s.salary?.bank && typeof s.salary.bank.key === 'string' && s.salary.bank.key ? { ...s.salary.bank, doc: typeof s.salary.bank.doc === 'string' && /^\d{11,14}$/.test(s.salary.bank.doc) ? s.salary.bank.doc : undefined } : undefined,
+      bank: s.salary?.bank && typeof s.salary.bank.key === 'string' && s.salary.bank.key ? { ...s.salary.bank, doc: typeof s.salary.bank.doc === 'string' && /^\d{11,14}$/.test(s.salary.bank.doc) ? s.salary.bank.doc : undefined, variants: cleanVariants(s.salary.bank.variants) } : undefined,
       dismissedKeys: Array.isArray(s.salary?.dismissedKeys) ? s.salary.dismissedKeys.filter((x) => typeof x === 'string').slice(-100) : [],
-      links: Array.isArray(s.salary?.links) ? s.salary.links.filter((l) => l && typeof l.month === 'string' && typeof l.txId === 'string' && Number.isFinite(l.amountCents) && Number.isFinite(l.forecastCents)).slice(-240) : [],
+      links: Array.isArray(s.salary?.links) ? s.salary.links.filter((l) => l && typeof l.month === 'string' && typeof l.txId === 'string' && Number.isFinite(l.amountCents) && Number.isFinite(l.forecastCents)).map(cleanLink).slice(-240) : [],
       notSalaryTxIds: Array.isArray(s.salary?.notSalaryTxIds) ? s.salary.notSalaryTxIds.filter((x) => typeof x === 'string').slice(-500) : [],
       keepBothMonths: Array.isArray(s.salary?.keepBothMonths) ? s.salary.keepBothMonths.filter((x) => typeof x === 'string').slice(-120) : [],
       ignoredRaiseCents: Number.isFinite(s.salary?.ignoredRaiseCents) && (s.salary?.ignoredRaiseCents ?? 0) > 0 ? s.salary!.ignoredRaiseCents : undefined,

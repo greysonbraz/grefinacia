@@ -1,5 +1,5 @@
 import { costMonth } from './ledger';
-import type { AppData, Cents, ISODate, Settings, Transaction, YearMonth } from '../lib/types';
+import type { AppData, Cents, ISODate, SalaryLink, SalaryVariant, Settings, Transaction, YearMonth } from '../lib/types';
 import { addDays, addMonthsYM, daysInMonth, diffDays, makeDate, monthOf, monthRange } from '../lib/dates';
 import { mulCents } from '../lib/money';
 import { COMMITMENT_KINDS } from '../lib/categories';
@@ -178,6 +178,48 @@ export function extraPayKind(description: string): ExtraPayKind | undefined {
 
 export const EXTRA_PAY_LABEL: Record<ExtraPayKind, string> = { '13': '13º salário', ferias: 'férias', plr: 'PLR', adiantamento: 'adiantamento', rescisao: 'rescisão' };
 
+// Palavra a mais que indica outro tipo de pagamento do mesmo pagador: nunca é aprendida como variação do salário.
+const OTHER_PAY = new Set([
+  'bonus', 'bonificacao', 'premio', 'premiacao', 'gratificacao', 'comissao', 'comissoes', 'abono', 'reembolso', 'auxilio', 'ajuda',
+  'beneficio', 'beneficios', 'diaria', 'diarias', 'extra', 'extras', 'hora', 'horas', 'vale', 'indenizacao', 'restituicao', 'acerto',
+]);
+/** Mesma palavra, aceitando nome cortado pelo banco ("ALIMENT" × "ALIMENTOS"; pelo menos 4 letras). */
+const sameWord = (a: string, b: string) => a === b || (a.length >= 4 && b.startsWith(a)) || (b.length >= 4 && a.startsWith(b));
+
+/**
+ * Variação da descrição que o app aprende quando você confirma que o crédito é o salário (versão 1.29.3, parte 2, D2).
+ * Só do MESMO pagador: todas as palavras do nome mais curto aparecem no outro (aceita nome cortado), com pelo menos
+ * duas palavras ou o mesmo CPF/CNPJ. Nunca aprende: CPF/CNPJ diferente, 13º/férias/PLR/adiantamento/rescisão, palavra a
+ * mais de outro tipo de pagamento (bônus, prêmio, comissão…), pagador fraco ou sem conta, outra conta, descrição que o
+ * app já reconhece ou que já foi aprendida. Devolve a identificação a aprender (ou nada).
+ */
+export function learnableVariant(settings: Settings, tx: Transaction): string | undefined {
+  const src = settings.salary.bank;
+  if (!src || weakPayer(src) || !src.accountId || tx.accountId !== src.accountId || !isBankIncome(tx)) return undefined;
+  const key = salaryKey(tx.description);
+  if (!key || key.startsWith('frase:') || key === src.key || extraPayKind(tx.description)) return undefined;
+  if ((src.variants ?? []).some((v) => v.key === key)) return undefined;
+  const doc = payerDoc(tx.description);
+  if (src.doc && doc && src.doc !== doc) return undefined;
+  if (payerMatch(src, tx.description, true) !== 'parecido') return undefined; // "mesmo" já é reconhecido; "outro" é outro pagador
+  const a = src.key.split(' ').filter((w) => !SUFFIX.has(w));
+  const b = coreWords(tx.description);
+  if (b.some((w) => OTHER_PAY.has(w) && !a.includes(w))) return undefined;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  if (!short.length || !short.every((w) => long.some((x) => sameWord(w, x)))) return undefined;
+  if (short.length < 2 && !(src.doc && doc === src.doc)) return undefined;
+  return key;
+}
+
+/** Variação aprendida que reconhece este crédito (só créditos com data a partir do dia em que foi aprendida). */
+export function variantFor(src: { key: string; doc?: string; variants?: SalaryVariant[] }, tx: Transaction): SalaryVariant | undefined {
+  if (!src.variants?.length) return undefined;
+  const doc = payerDoc(tx.description);
+  if (src.doc && doc && src.doc !== doc) return undefined;
+  const key = salaryKey(tx.description);
+  return src.variants.find((v) => v.key === key && tx.date >= v.from);
+}
+
 const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.floor((s.length - 1) / 2)] : 0; };
 const isBankIncome = (t: Transaction) => t.type === 'income' && t.source === 'import';
 
@@ -254,10 +296,11 @@ export type SalaryQuestion =
   | { kind: 'dobro'; month: YearMonth; tx: Transaction; manual: Transaction } // você já confirmou o previsto e o banco também trouxe
   | { kind: 'reajuste'; newCents: Cents; months: YearMonth[] } // valor diferente em dois meses seguidos
   | { kind: 'parecido'; month: YearMonth; txs: Transaction[] } // descrição parecida (ou identificação fraca): é o salário?
-  | { kind: 'sumiu'; month: YearMonth; amountCents: Cents; date: ISODate }; // o crédito associado não está mais no app
+  | { kind: 'sumiu'; month: YearMonth; amountCents: Cents; date: ISODate } // o crédito associado não está mais no app
+  | { kind: 'revisar'; month: YearMonth; link: SalaryLink; tx?: Transaction }; // a variação usada foi apagada: manter ou desfazer?
 
 export interface SalaryReconcile {
-  link: { month: YearMonth; tx: Transaction; forecast?: Transaction }[]; // associações automáticas (sem dúvida)
+  link: { month: YearMonth; tx: Transaction; forecast?: Transaction; via?: string }[]; // associações automáticas (sem dúvida); via = variação aprendida usada
   /** O crédito associado saiu do app e voltou igual (mesma identificação do banco): a associação passa para ele. */
   repoint: { month: YearMonth; from: string; to: string }[];
   questions: SalaryQuestion[];
@@ -280,6 +323,10 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
     if (same && (l.fitId || l.payerKey)) { out.repoint.push({ month: l.month, from: l.txId, to: same.id }); taken.add(same.id); }
     else out.questions.push({ kind: 'sumiu', month: l.month, amountCents: l.amountCents, date: l.date });
   }
+  // "Precisa revisar" (D2): associação automática que dependia de uma variação apagada; nada é desfeito sozinho
+  for (const l of activeLinks(settings)) {
+    if (l.reviewAt && !l.keptAt) out.questions.push({ kind: 'revisar', month: l.month, link: l, tx: data.transactions.find((t) => t.id === l.txId) });
+  }
   const src = settings.salary.bank;
   const rec = data.recurrences.find((r) => r.source === 'salary' && r.active);
   if (!src || !rec || settings.salary.amountCents <= 0) return out;
@@ -298,7 +345,10 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
   // regras da 1.29.3 (decisão D1 do dono): só para créditos com data a partir do dia em que a versão começou a valer
   const rulesFrom = settings.salary.rulesFrom;
   const fresh = (t: Transaction) => !!rulesFrom && t.date >= rulesFrom;
-  const match = (t: Transaction) => payerMatch(src, t.description, fresh(t));
+  const baseMatch = (t: Transaction) => payerMatch(src, t.description, fresh(t));
+  // variação aprendida com a sua confirmação (parte 2): só para créditos a partir do dia em que foi aprendida
+  const via = (t: Transaction) => (baseMatch(t) === 'mesmo' ? undefined : variantFor(src, t)?.id);
+  const match = (t: Transaction) => (via(t) ? 'mesmo' : baseMatch(t));
   const extra = (t: Transaction) => !!extraPayKind(t.description);
   // 13º, férias, PLR, adiantamento ou rescisão (créditos novos) saem da comparação quando há outro crédito no mês:
   // o salário é decidido sem eles, e eles continuam como receita normal
@@ -329,7 +379,7 @@ export function reconcileSalary(data: AppData, settings: Settings, today: ISODat
     // identificação fraca (uma palavra só, sem CPF/CNPJ), sem conta, ou crédito de 13º/férias/PLR/adiantamento/rescisão
     // (qualquer data): nunca associa sozinho
     if (weak || extra(tx)) { out.questions.push({ kind: 'parecido', month: ym, txs: [tx] }); continue; }
-    out.link.push({ month: ym, tx, forecast: occ });
+    out.link.push({ month: ym, tx, forecast: occ, via: via(tx) });
   }
   // reajuste: os dois últimos salários associados diferem mais de 10% do esperado, no mesmo sentido
   const last = linked.filter((l) => l.month >= addMonthsYM(monthOf(today), -3)).sort((a, b) => b.month.localeCompare(a.month)).slice(0, 2);

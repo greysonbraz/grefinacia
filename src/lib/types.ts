@@ -423,6 +423,22 @@ export interface SalaryBankSource {
   accountId?: string;
   confirmedAt: string;
   doc?: string; // CPF/CNPJ que aparece na descrição, quando houver (outro número = outro pagador)
+  /** Descrições do mesmo pagador aprendidas com a sua confirmação (versão 1.29.3, parte 2). */
+  variants?: SalaryVariant[];
+}
+
+/**
+ * Variação da descrição do pagador aprendida quando você confirmou que um crédito era o salário (decisão D2).
+ * Só vale para créditos com data a partir do dia da confirmação. Desfazer a associação que ensinou apaga a variação.
+ */
+export interface SalaryVariant {
+  id: string;
+  key: string; // identificação aprendida (mesma regra de salaryKey)
+  label: string; // como veio do banco
+  month: string; // mês da associação que ensinou
+  txId: string; // crédito que ensinou (não é alterado)
+  from: ISODate; // vale para créditos com data a partir deste dia
+  at: string;
 }
 
 /**
@@ -442,6 +458,14 @@ export interface SalaryLink {
   payerKey?: string;
   /** A previsão como estava antes de sair (para desfazer devolvendo exatamente a mesma). */
   restore?: { id: string; status: 'pending' | 'paid'; date: ISODate; paidDate?: ISODate; accountId?: string; amountCents: Cents };
+  /** Esta associação (feita por você) ensinou uma variação da descrição (id da variação). */
+  learnedVariant?: string;
+  /** Associação automática que só reconheceu o crédito por uma variação aprendida (id da variação). */
+  viaVariant?: string;
+  /** "Precisa revisar": a variação de que esta associação dependia foi apagada (nada foi desfeito sozinho). */
+  reviewAt?: string;
+  /** Você revisou e escolheu "Manter" (a variação não volta). */
+  keptAt?: string;
 }
 
 export interface Settings {
