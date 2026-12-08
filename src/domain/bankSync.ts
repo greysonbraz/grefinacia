@@ -1,4 +1,4 @@
-import type { Account, Card, ISODate, Settings } from '../lib/types';
+import type { Account, BankBillPayment, Card, ISODate, Settings } from '../lib/types';
 import { addDays, diffDays, toISO } from '../lib/dates';
 import type { Statement, StatementRow } from './statement';
 import type { PreviewRow, Target } from './importer';
@@ -24,10 +24,11 @@ const CARD_PAYMENT = /\b(pagamento|pagto|pgto|pag\.?) (recebido|efetuado|de fatu
  *   cartão pode mudar no fechamento da fatura (aí a conferência por data, valor e descrição evita duplicar).
  * - Moeda estrangeira só entra se a Pluggy informar o valor em reais.
  */
-export function toStatement(acc: PluggyAccount, txs: PluggyTransaction[], billDue: Record<string, ISODate> = {}): Statement & { skipped: { pending: number; payments: number; foreign: number } } {
+export function toStatement(acc: PluggyAccount, txs: PluggyTransaction[], billDue: Record<string, ISODate> = {}): Statement & { skipped: { pending: number; payments: number; foreign: number }; payments: BillPaymentLine[] } {
   const card = acc.type === 'CREDIT';
   const rows: StatementRow[] = [];
   const skipped = { pending: 0, payments: 0, foreign: 0 };
+  const payments: BillPaymentLine[] = [];
   for (const t of txs) {
     const date = typeof t.date === 'string' ? t.date.slice(0, 10) : '';
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
@@ -44,6 +45,8 @@ export function toStatement(acc: PluggyAccount, txs: PluggyTransaction[], billDu
     if (card) {
       if (value < 0 && CARD_PAYMENT.test(t.description ?? '')) {
         skipped.payments++;
+        // 1.29.3 (D4): guardado só como comprovante do pagamento da fatura, nunca como lançamento
+        payments.push({ fitId: t.providerId ? `of:${t.providerId}` : `pg:${t.id}`, date, amountCents: toCents(value), description: (t.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) });
         continue;
       }
       amount = value > 0 ? -toCents(value) : toCents(value);
@@ -60,7 +63,26 @@ export function toStatement(acc: PluggyAccount, txs: PluggyTransaction[], billDu
     const billId = inst?.billId ?? undefined;
     rows.push({ date, amount, description: description || (amount > 0 ? 'Crédito' : 'Débito'), fitId: t.providerId ? `of:${t.providerId}` : `pg:${t.id}`, bankCategory: t.category || undefined, dueDate: card && billId ? billDue[billId] : undefined });
   }
-  return { format: 'csv', kind: card ? 'cartao' : 'conta', bank: 'Meu Pluggy', rows, warnings: [], skipped };
+  return { format: 'csv', kind: card ? 'cartao' : 'conta', bank: 'Meu Pluggy', rows, warnings: [], skipped, payments };
+}
+
+/** Linha de pagamento de fatura que o banco mandou (fora dos lançamentos). */
+export interface BillPaymentLine { fitId: string; date: ISODate; amountCents: number; description: string }
+
+/**
+ * "Pagamento de fatura" no extrato da conta que ficou de fora da importação (os gastos já vêm pela fatura do
+ * cartão): vira só comprovante. O que você importou como lançamento não entra aqui.
+ */
+export function accountBillPayments(rows: PreviewRow[]): BillPaymentLine[] {
+  return rows.filter((r) => r.flag === 'fatura' && !r.include && r.type === 'expense' && r.row.fitId).map((r) => ({ fitId: r.row.fitId!, date: r.row.date, amountCents: r.amountCents, description: r.row.description.slice(0, 80) }));
+}
+
+/** Junta comprovantes novos aos guardados: sem repetir (mesmo identificador do banco), só dos últimos 400 dias, até 200. */
+export function mergeBillPayments(prev: BankBillPayment[], add: BankBillPayment[], today: ISODate): BankBillPayment[] {
+  const from = addDays(today, -400);
+  const by = new Map<string, BankBillPayment>();
+  for (const p of [...prev, ...add]) if (p.date >= from && !by.has(p.fitId)) by.set(p.fitId, p);
+  return [...by.values()].sort((a, b) => a.date.localeCompare(b.date) || a.fitId.localeCompare(b.fitId)).slice(-200);
 }
 
 /**

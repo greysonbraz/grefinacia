@@ -81,12 +81,13 @@ export function featuredBill(bills: CardBill[]): CardBill | null {
 }
 
 /**
- * Pagamentos que o app pode desfazer: os feitos pelo botão Pagar ou pelo vencimento automático, e compras de
+ * Pagamentos que o app pode desfazer: os feitos pelo botão Pagar, pelo vencimento automático ou reconhecidos pelo
+ * banco numa fatura desfeita na revisão (1.29.3, D4), e compras de
  * faturas que ainda não venceram mas estão marcadas como pagas (pagamento antecipado por engano em versões antigas).
  * Nunca mexe no que o banco trouxe já pago depois do vencimento.
  */
 export function undoablePayments(items: Transaction[], dueDate: ISODate, today: ISODate): Transaction[] {
-  return items.filter((t) => t.type === 'expense' && t.status === 'paid' && (t.paidVia === 'app' || t.paidVia === 'vencimento' || (!t.paidVia && dueDate > today)));
+  return items.filter((t) => t.type === 'expense' && t.status === 'paid' && (t.paidVia === 'app' || t.paidVia === 'vencimento' || t.paidVia === 'banco' || (!t.paidVia && dueDate > today)));
 }
 
 /** Faturas que ainda não venceram e têm compras marcadas como pagas sem ser pelo app nesta versão: para você revisar. */

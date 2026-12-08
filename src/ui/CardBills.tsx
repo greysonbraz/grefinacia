@@ -59,7 +59,7 @@ export function CardBills({ onClose, cardId: initial, dueDate: initialDue }: { o
               {cur.items.length === 0 && <div className="hint">Nenhum lançamento desta fatura no app.</div>}
               {cur.items.map((t) => (
                 <div className="kv" key={t.id}>
-                  <span>{t.description}<br /><span className="hint">{formatDateBR(t.date)}{t.status === 'paid' && t.paidVia === 'app' ? ' · paga pelo app' : ''}</span></span>
+                  <span>{t.description}<br /><span className="hint">{formatDateBR(t.date)}{t.status === 'paid' && t.paidVia === 'app' ? ' · paga pelo app' : t.status === 'paid' && t.paidVia === 'banco' ? ' · paga (o banco confirmou)' : t.status === 'pending' && t.paidVia === 'desfeito' ? ' · pagamento desfeito' : ''}</span></span>
                   <b className={'num ' + (t.type === 'income' ? 'pos' : '')}>{t.type === 'income' ? '−' : ''}{formatBRL(t.amountCents)}</b>
                 </div>
               ))}
@@ -77,7 +77,11 @@ export function CardBills({ onClose, cardId: initial, dueDate: initialDue }: { o
 function BillActions({ bill, synced, undoable, onAsk }: { bill: CardBill; synced: boolean; undoable: number; onAsk: (k: 'pagar' | 'vencimento' | 'desfazer') => void }) {
   const today = useStore((s) => s.today);
   const autoSince = useStore((s) => s.settings.bank.autoPaySince);
-  const hint = bill.status === 'futura' ? 'Fatura futura: ainda não dá para pagar.'
+  // compra cujo pagamento você desfez: o app nunca a marca como paga sozinho pela data (1.29.3, D4)
+  const undone = bill.items.some((t) => t.type === 'expense' && t.status === 'pending' && t.paidVia === 'desfeito');
+  const askHome = useStore((s) => (s.settings.bills?.undone ?? []).some((u) => u.cardId === bill.items[0]?.cardId && u.dueDate === bill.dueDate));
+  const hint = undone && (bill.status === 'vencida' || bill.status === 'fechada') ? `Você desfez o pagamento de compras desta fatura: o app não a marca como paga pela data.${askHome ? ' Ele só reconhece o pagamento se o banco confirmar com segurança; senão, pergunta no Início.' : ''}`
+    : bill.status === 'futura' ? 'Fatura futura: ainda não dá para pagar.'
     : bill.status === 'aberta' ? `Aberta: recebe compras até ${formatDateBR(bill.closingDate)}. Dá para pagar depois de fechar.`
     : bill.status === 'fechada' && synced ? `Fechada. O banco debita no vencimento (${formatDateBR(bill.dueDate)}).`
     : bill.status === 'vencida' && synced ? (autoSince && bill.dueDate >= autoSince ? 'Venceu: será marcada como paga hoje.' : 'Venceu antes da regra automática. Se o banco já debitou, marque como paga no vencimento.')

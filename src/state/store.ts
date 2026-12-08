@@ -1,9 +1,10 @@
 import { dueForCardPurchase, repairCardInstallments } from '../domain/installments';
 import { autoPayDue, canPayInvoice, cardBills, undoablePayments } from '../domain/bills';
+import { reviewableIds, undoneBillChecks } from '../domain/billReview';
 import { deletionPlan, ignoredEntry, type DeleteScope } from '../domain/deletion';
 import { planCardMerge } from '../domain/cardmerge';
 import { useSyncExternalStore } from 'react';
-import type { AppData, Cents, CollectionName, CryptoOperation, ImportBatch, DividendEvent, HistoryPoint, MarketHistory, Operation, Settings, Transaction, Transfer, ISODate, Goal, IgnoredBankItem, SalaryLink, SalaryVariant, ThirteenthMark } from '../lib/types';
+import type { AppData, Cents, CollectionName, CryptoOperation, ImportBatch, DividendEvent, HistoryPoint, MarketHistory, Operation, Settings, Transaction, Transfer, ISODate, Goal, IgnoredBankItem, SalaryLink, SalaryVariant, ThirteenthMark, BillReviewEntry, BankBillPayment } from '../lib/types';
 import { DATA_KEYS, DEFAULT_SETTINGS, emptyData } from '../lib/defaults';
 import { todayISO, monthOf, nowISOTime, makeDate } from '../lib/dates';
 import { uid } from '../lib/ids';
@@ -21,7 +22,7 @@ import { fetchDividends, fetchQuotes, resolveDividendProvider, type FetchError }
 import { isNative } from '../services/platform';
 import { forgetPluggyKey, getItem, listAccounts, listBills, listInvestments, listTransactions, pluggyApiKey, type PluggyAccount } from '../services/pluggy';
 import { mergeInvestments } from '../domain/bankInvest';
-import { applyBankCategories, autoSelect, localDay, neutralKind, pixOnCreditPairs, newAccountFor, newCardFor, syncFrom, targetFor, toStatement } from '../domain/bankSync';
+import { accountBillPayments, applyBankCategories, autoSelect, localDay, mergeBillPayments, neutralKind, pixOnCreditPairs, newAccountFor, newCardFor, syncFrom, targetFor, toStatement } from '../domain/bankSync';
 import { buildPreview, buildTransactions, makeBatch } from '../domain/importer';
 import { ensureChannels, fireNow, syncScheduled } from '../services/notify';
 import { syncRunnerConfig } from '../services/background';
@@ -297,6 +298,8 @@ export async function rollDay(): Promise<void> {
   else scheduleAfterChange();
   // virou o dia: faturas de cartão ligado ao banco que venceram são consideradas pagas (regra aprovada em 29/11/2026)
   await autoPayBankCards();
+  // fatura desfeita na revisão: só com correspondência segura do banco (D4); senão o Início pergunta
+  await recognizeBillPayments();
   await reconcileSalaryNow();
 }
 export const lock = () => state.settings.security.enabled && set({ locked: true });
@@ -362,12 +365,6 @@ export async function ignoreTransfer(tr: Transfer): Promise<void> {
 /** Tira da lista de ignorados: volta na próxima sincronização (se estiver no período buscado) ou em "Refazer a importação". */
 export async function restoreIgnored(fitId: string): Promise<void> {
   await updateSettings({ bank: { ...state.settings.bank, ignored: (state.settings.bank.ignored ?? []).filter((x) => x.fitId !== fitId) } });
-}
-
-/** Fatura que ainda não venceu, marcada como paga: você confirmou que está certo (não pergunta mais). */
-export async function keepPrepaidBill(cardId: string, dueDate: ISODate): Promise<void> {
-  const list = state.data.transactions.filter((t) => t.cardId === cardId && t.dueDate === dueDate && t.type === 'expense' && t.status === 'paid' && !t.paidVia);
-  if (list.length) await upsert('transactions', list.map((t) => ({ ...t, paidVia: 'app' as const })));
 }
 
 /** Lançamento que parece pagamento de fatura e você decidiu manter: não pergunta mais. */
@@ -452,6 +449,127 @@ export async function autoPayBankCards(): Promise<number> {
   await upsert('transactions', list);
   return list.length;
 }
+// ---------- revisão das faturas (1.29.3, Parte 5) e fatura desfeita que vence (D4) ----------
+const billsState = (): NonNullable<Settings['bills']> => state.settings.bills ?? { review: [], undone: [], payments: [] };
+const reviewSnap = (t: Transaction): BillReviewEntry['items'][number] => ({ txId: t.id, description: t.description.slice(0, 120), amountCents: t.amountCents, status: t.status, paidDate: t.paidDate, accountId: t.accountId, paidVia: t.paidVia });
+const undoneChecks = () => undoneBillChecks(state.data, state.settings, state.today, bankBillsFor);
+
+/**
+ * Revisão das faturas pagas antes do vencimento: manter ou desfazer o pagamento de uma compra ou da fatura toda.
+ * Só depois da sua confirmação na tela, com cópia de segurança antes. O histórico guarda como cada compra estava
+ * (data em que foi marcada como paga e conta), para nada se perder. Desfazer volta a compra para "a pagar" (o valor
+ * volta ao saldo) e a fatura passa a seguir a decisão D4: nunca é paga só pela data.
+ */
+export async function reviewBill(action: 'manter' | 'desfazer', cardId: string, dueDate: ISODate, txIds: string[], scope: 'compra' | 'fatura'): Promise<string | null> {
+  const ok = () => {
+    const can = reviewableIds(state.data, state.today, cardId, dueDate);
+    return txIds.length > 0 && txIds.every((id) => can.has(id));
+  };
+  const changed = 'Esta compra já foi revisada ou mudou. Abra a revisão de novo.';
+  if (!ok()) return changed;
+  await db.createSafetyCopy('fatura', state.data, state.settings);
+  if (!ok()) return changed; // mudou enquanto a cópia era feita: nada é alterado
+  const ids = new Set(txIds);
+  const list = state.data.transactions.filter((t) => ids.has(t.id));
+  const at = new Date().toISOString();
+  const entry: BillReviewEntry = { id: uid('rev_'), at, action, scope, cardId, dueDate, items: list.map(reviewSnap) };
+  await upsert('transactions', list.map((t) => (action === 'manter' ? { ...t, paidVia: 'app' as const } : { ...t, status: 'pending' as const, paidDate: undefined, accountId: undefined, paidVia: 'desfeito' as const })));
+  const b = billsState();
+  let undone = b.undone;
+  if (action === 'desfazer') {
+    const cur = undone.find((u) => u.cardId === cardId && u.dueDate === dueDate);
+    // compra desfeita de novo: uma resposta anterior não vale mais para ela
+    undone = cur ? undone.map((u) => (u === cur ? { id: u.id, cardId, dueDate, at: u.at } : u)) : [...undone, { id: uid('ud_'), cardId, dueDate, at }];
+  }
+  await updateSettings({ bills: { ...b, review: [...b.review, entry].slice(-400), undone: undone.slice(-120) } });
+  return null;
+}
+
+/** "Voltar como estava": desfaz uma ação da revisão pelo histórico, só nas compras que não mudaram depois. Com cópia antes. */
+export async function revertBillReview(entryId: string): Promise<string | null> {
+  const e = billsState().review.find((x) => x.id === entryId);
+  if (!e || e.revertedAt || (e.action !== 'manter' && e.action !== 'desfazer')) return 'Não há o que voltar nesta ação.';
+  const left = (t: Transaction) => (e.action === 'manter' ? t.status === 'paid' && t.paidVia === 'app' : t.status === 'pending' && t.paidVia === 'desfeito');
+  const pick = () => e.items.flatMap((i) => {
+    const t = state.data.transactions.find((x) => x.id === i.txId);
+    return t && left(t) ? [{ i, t }] : [];
+  });
+  if (!pick().length) return 'As compras desta ação mudaram depois; nada foi alterado.';
+  await db.createSafetyCopy('fatura', state.data, state.settings);
+  const list = pick();
+  if (!list.length) return 'As compras desta ação mudaram depois; nada foi alterado.';
+  await upsert('transactions', list.map(({ i, t }) => ({ ...t, status: i.status, paidDate: i.paidDate, accountId: i.accountId, paidVia: i.paidVia })));
+  const b = billsState();
+  await updateSettings({ bills: { ...b, review: b.review.map((x) => (x.id === entryId ? { ...x, revertedAt: new Date().toISOString() } : x)) } });
+  return null;
+}
+
+/**
+ * Sua resposta à pergunta "A fatura de X venceu. Foi paga?" (D4). "Paga" marca como pagas as compras desfeitas desta
+ * fatura, na data e conta que você escolheu. "Parcial" (só uma parte ou o mínimo) e "não paga" não mudam nenhum
+ * lançamento: só param a pergunta. Cópia de segurança antes de tudo.
+ */
+export async function answerUndoneBill(recId: string, answer: 'paga' | 'parcial' | 'nao_paga', opts: { date?: ISODate; accountId?: string } = {}): Promise<string | null> {
+  const find = () => undoneChecks().find((c) => c.rec.id === recId && c.state === 'perguntar');
+  const c = find();
+  if (!c || !c.bill) return 'Esta fatura não está esperando resposta.';
+  if (answer === 'paga') {
+    if (!opts.date || !/^\d{4}-\d{2}-\d{2}$/.test(opts.date) || opts.date > state.today || opts.date < c.bill.closingDate) return `Escolha uma data entre o fechamento da fatura (${c.bill.closingDate.split('-').reverse().join('/')}) e hoje.`;
+    if (!opts.accountId || !state.data.accounts.some((a) => a.id === opts.accountId)) return 'Escolha a conta de onde saiu o pagamento.';
+  }
+  await db.createSafetyCopy('fatura', state.data, state.settings);
+  const c2 = find();
+  if (!c2) return 'Esta fatura mudou enquanto a cópia era feita; nada foi alterado.';
+  const at = new Date().toISOString();
+  if (answer === 'paga') await upsert('transactions', c2.pending.map((t) => ({ ...t, status: 'paid' as const, paidDate: opts.date, accountId: opts.accountId, paidVia: 'app' as const })));
+  const b = billsState();
+  const entry: BillReviewEntry = { id: uid('rev_'), at, action: answer, scope: 'fatura', cardId: c2.rec.cardId, dueDate: c2.rec.dueDate, items: c2.pending.map(reviewSnap) };
+  await updateSettings({ bills: { ...b, review: [...b.review, entry].slice(-400), undone: b.undone.map((u) => (u.id === recId ? { ...u, answer, answeredAt: at, paidDate: answer === 'paga' ? opts.date : undefined, accountId: answer === 'paga' ? opts.accountId : undefined, evidenceFitId: undefined, seenAt: undefined } : u)) } });
+  return null;
+}
+
+/** Voltar a perguntar uma fatura que você respondeu "só uma parte" ou "não paguei". Não muda lançamento. */
+export async function reopenUndoneBill(recId: string): Promise<string | null> {
+  const c = undoneChecks().find((x) => x.rec.id === recId && x.state === 'respondida');
+  if (!c) return 'Esta fatura não tem resposta para refazer.';
+  await db.createSafetyCopy('fatura', state.data, state.settings);
+  const b = billsState();
+  const entry: BillReviewEntry = { id: uid('rev_'), at: new Date().toISOString(), action: 'reabrir', scope: 'fatura', cardId: c.rec.cardId, dueDate: c.rec.dueDate, items: c.pending.map(reviewSnap) };
+  await updateSettings({ bills: { ...b, review: [...b.review, entry].slice(-400), undone: b.undone.map((u) => (u.id === recId ? { id: u.id, cardId: u.cardId, dueDate: u.dueDate, at: u.at } : u)) } });
+  return null;
+}
+
+/** Você viu o aviso de pagamento reconhecido pelo banco (só some do Início; nada muda nos lançamentos). */
+export async function seenUndoneBill(recId: string): Promise<void> {
+  const b = billsState();
+  await updateSettings({ bills: { ...b, undone: b.undone.map((u) => (u.id === recId ? { ...u, seenAt: new Date().toISOString() } : u)) } });
+}
+
+/**
+ * D4: reconhece o pagamento de fatura desfeita na revisão só quando o banco mostra uma correspondência segura (todos
+ * os critérios em `bankMatch`). Marca as compras desfeitas como pagas na data e pela conta do pagamento do banco,
+ * guarda qual comprovante foi usado e faz cópia de segurança antes. Dá para desfazer em Faturas.
+ */
+export async function recognizeBillPayments(): Promise<number> {
+  let n = 0;
+  for (let guard = 0; guard < 60; guard++) {
+    const first = undoneChecks().find((c) => c.state === 'reconhecer');
+    if (!first) break;
+    if (n === 0) await db.createSafetyCopy('fatura', state.data, state.settings);
+    const c = undoneChecks().find((x) => x.rec.id === first.rec.id && x.state === 'reconhecer');
+    if (!c?.bank?.match || !c.card) break;
+    const p = c.bank.match;
+    const accountId = p.side === 'conta' ? p.accountId : c.card.accountId;
+    const at = new Date().toISOString();
+    await upsert('transactions', c.pending.map((t) => ({ ...t, status: 'paid' as const, paidDate: p.date, accountId, paidVia: 'banco' as const })));
+    const b = billsState();
+    const entry: BillReviewEntry = { id: uid('rev_'), at, action: 'banco', scope: 'fatura', cardId: c.rec.cardId, dueDate: c.rec.dueDate, items: c.pending.map(reviewSnap), evidenceFitId: p.fitId };
+    await updateSettings({ bills: { ...b, review: [...b.review, entry].slice(-400), undone: b.undone.map((u) => (u.id === c.rec.id ? { ...u, answer: 'banco' as const, answeredAt: at, paidDate: p.date, accountId, evidenceFitId: p.fitId, seenAt: undefined } : u)) } });
+    n++;
+  }
+  return n;
+}
+
 export async function deleteRecurrence(id: string): Promise<void> {
   const pend = state.data.transactions.filter((t) => t.recurrenceId === id && t.status === 'pending').map((t) => t.id);
   await remove('transactions', pend);
@@ -1146,6 +1264,7 @@ export async function syncBank(): Promise<{ imported: number; accounts: number; 
   const lastByAcc = { ...state.bank.lastSyncByAccount };
   const report: SyncReport[] = [];
   const bills: NonNullable<BankState['bills']> = { ...(state.bank.bills ?? {}) };
+  const billPays: BankBillPayment[] = [];
   for (const acc of state.bank.accounts) {
     const target = targetFor(b.links[acc.id]);
     if (!target) continue;
@@ -1168,9 +1287,12 @@ export async function syncBank(): Promise<{ imported: number; accounts: number; 
       }
       const st = toStatement(acc, txs, billDue);
       if (target.kind === 'cartao') await fixCardDueDates(target.cardId, st.rows);
+      // 1.29.3 (D4): pagamento da fatura informado pelo banco fica só como comprovante (nunca vira lançamento)
+      if (target.kind === 'cartao') billPays.push(...st.payments.map((p) => ({ ...p, side: 'cartao' as const, cardId: target.cardId, at: attempt })));
       const pre = autoSelect(applyBankCategories(buildPreview(st, target, state.data, state.settings)), cardsSynced);
       const pixCredit = target.kind === 'conta' && cardsSynced ? pixOnCreditPairs(pre) : new Set<string>();
       const preview = pre.map((r) => (pixCredit.has(r.key) ? { ...r, include: false } : r));
+      if (target.kind === 'conta') billPays.push(...accountBillPayments(preview).map((p) => ({ ...p, side: 'conta' as const, accountId: target.accountId, at: attempt })));
       const count = (f: string) => preview.filter((r) => r.flag === f && !r.include).length;
       const id = uid('imp_');
       // entre contas suas e aplicação/resgate de investimento: viram transferência (mexem no saldo, não em receitas/despesas)
@@ -1221,6 +1343,12 @@ export async function syncBank(): Promise<{ imported: number; accounts: number; 
   await autoPayBankCards();
   await reconcileSalaryNow();
   await saveBank({ bills, investReport, report, lastAttempt: attempt, lastSyncByAccount: lastByAcc, ...(errors.length && !accountsDone ? { error: errors[0] } : { lastOkAt: attempt, error: undefined }) });
+  if (billPays.length) {
+    const cur = billsState();
+    const merged = mergeBillPayments(cur.payments, billPays, state.today);
+    if (merged.map((p) => p.fitId).join() !== cur.payments.map((p) => p.fitId).join()) await updateSettings({ bills: { ...billsState(), payments: merged } });
+  }
+  await recognizeBillPayments();
   return { imported, accounts: accountsDone, errors };
 }
 

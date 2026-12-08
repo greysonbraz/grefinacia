@@ -6,8 +6,9 @@ import { ThirteenthTxActions } from './SalaryBank';
 import { FORECAST_MAX_MONTHS, forecastMonth, forecastRows, type ForecastItemKind } from '../domain/analysis';
 import { Agenda } from './Agenda';
 import { TransferForm } from './Settings';
-import { bankBillsFor, defaultAccountId, deleteRecurrence, deleteWithScope, ignoreTransfer, keepInvoicePayment, keepPrepaidBill, markPaid, remove, rollDay, saveTransaction, syncedCardIds, toast, undoInvoicePayment, updateSettings, upsert, useStore } from '../state/store';
+import { bankBillsFor, defaultAccountId, deleteRecurrence, deleteWithScope, ignoreTransfer, keepInvoicePayment, markPaid, remove, rollDay, saveTransaction, syncedCardIds, toast, updateSettings, upsert, useStore } from '../state/store';
 import { canPayInvoice, cardBills, featuredBill, INVOICE_STATUS_LABEL, prepaidFutureBills } from '../domain/bills';
+import { BillReviewSheet } from './BillReview';
 import { deleteScopes, deletionPlan, fromBank, type DeleteScope } from '../domain/deletion';
 import type { PaymentMethod, Transaction, Transfer, TxKind, TxType } from '../lib/types';
 import { KIND_DEFAULT_CATEGORY, KIND_LABEL, PAYMENT_LABEL } from '../lib/categories';
@@ -727,6 +728,7 @@ function InvoiceStrip({ onOpenBills }: { onOpenBills: () => void }) {
   }).filter((r) => r.count > 0);
   const total = rows.reduce((s, r) => s + r.count, 0);
   const prepaid = prepaidFutureBills(data, today);
+  const hasReview = useStore((s) => (s.settings.bills?.review.length ?? 0) + (s.settings.bills?.undone.length ?? 0) > 0);
   const suspects = invoicePaymentSuspects(data, kept ?? []);
   if (!data.cards.length) return null;
   return (
@@ -740,8 +742,11 @@ function InvoiceStrip({ onOpenBills }: { onOpenBills: () => void }) {
       {prepaid.length > 0 && (
         <button className="alert warn" onClick={() => setReview('prepaid')}>
           <TriangleAlert size={20} />
-          <div><div className="t">{prepaid.length === 1 ? '1 fatura que ainda não venceu está' : `${prepaid.length} faturas que ainda não venceram estão`} marcada{prepaid.length === 1 ? '' : 's'} como paga{prepaid.length === 1 ? '' : 's'}</div><div className="s">Pode ter sido um toque em Pagar antes da hora. Toque para revisar.</div></div>
+          <div><div className="t">{prepaid.length === 1 ? '1 fatura que ainda não venceu está' : `${prepaid.length} faturas que ainda não venceram estão`} marcada{prepaid.length === 1 ? '' : 's'} como paga{prepaid.length === 1 ? '' : 's'}</div><div className="s">Pode ter sido um toque em Pagar antes da hora. Toque para revisar compra por compra.</div></div>
         </button>
+      )}
+      {prepaid.length === 0 && hasReview && (
+        <button className="row link" onClick={() => setReview('prepaid')}><div className="ic"><CreditCard size={18} /></div><div className="mid"><div className="t">Revisão das faturas</div><div className="s">Histórico e faturas que você desfez</div></div><ChevronRight size={18} /></button>
       )}
       <div className="group">
         {rows.map(({ card, featured }) => featured && (
@@ -755,7 +760,7 @@ function InvoiceStrip({ onOpenBills }: { onOpenBills: () => void }) {
       </div>
       {open && <CardBills cardId={open.cardId} dueDate={open.dueDate} onClose={() => setOpen(null)} />}
       {review === 'suspects' && <SuspectsSheet list={suspects} onClose={() => setReview(null)} />}
-      {review === 'prepaid' && <PrepaidSheet list={prepaid} onClose={() => setReview(null)} />}
+      {review === 'prepaid' && <BillReviewSheet onClose={() => setReview(null)} />}
     </>
   );
 }
@@ -776,29 +781,6 @@ function SuspectsSheet({ list, onClose }: { list: Transaction[]; onClose: () => 
           <div className="btnrow">
             <button className="btn danger sm" disabled={busy} onClick={async () => { setBusy(true); await deleteWithScope(t, 'one', { backup: true }); setBusy(false); toast('Excluído (cópia de segurança guardada)'); }}>Excluir</button>
             <button className="btn ghost sm" disabled={busy} onClick={async () => { await keepInvoicePayment(t.id); toast('Mantido'); }}>Manter</button>
-          </div>
-        </div>
-      ))}
-      {list.length === 0 && <div className="hint">Tudo revisado.</div>}
-    </Sheet>
-  );
-}
-
-/** F1: faturas que ainda não venceram mas estão como pagas. Desfazer (volta o saldo) ou manter. */
-function PrepaidSheet({ list, onClose }: { list: { cardId: string; dueDate: string; cents: number; count: number }[]; onClose: () => void }) {
-  const data = useStore((s) => s.data);
-  const [busy, setBusy] = useState(false);
-  return (
-    <Sheet title="Faturas pagas antes do vencimento" onClose={onClose}>
-      <div className="note">Estas faturas ainda não venceram e estão marcadas como pagas, então o valor já saiu do saldo. Se foi um toque em Pagar por engano, desfaça. Nada muda sem você escolher.</div>
-      {list.map((b) => (
-        <div className="docitem" key={b.cardId + b.dueDate} style={{ marginBottom: 8 }}>
-          <div className="t">Fatura {data.cards.find((c) => c.id === b.cardId)?.name ?? ''}</div>
-          <div className="kv"><span>Vence</span><b>{formatDateBR(b.dueDate)}</b></div>
-          <div className="kv"><span>Marcado como pago</span><b className="num">{formatBRL(b.cents)} · {b.count} {b.count === 1 ? 'compra' : 'compras'}</b></div>
-          <div className="btnrow">
-            <button className="btn sm" disabled={busy} onClick={async () => { setBusy(true); const err = await undoInvoicePayment(b.cardId, b.dueDate); setBusy(false); toast(err ?? 'Pagamento desfeito (cópia de segurança guardada)', err ? 'err' : 'ok'); }}>Desfazer pagamento</button>
-            <button className="btn ghost sm" disabled={busy} onClick={async () => { await keepPrepaidBill(b.cardId, b.dueDate); toast('Mantida como paga'); }}>Está certo, manter</button>
           </div>
         </div>
       ))}

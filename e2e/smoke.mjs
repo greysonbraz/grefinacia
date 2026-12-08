@@ -765,6 +765,121 @@ try {
   ok(row.includes(febIn) && row.includes(febEnd), 'previsto: entrada e saldo de fevereiro iguais aos do Raio-X (' + row.replace(/\s+/g, ' ') + ')');
   await ctx5.close();
 } catch (e) { errors.push('EXCEPTION (previsto) ' + e.message); }
+// 1.29.3, parte 5: revisão das faturas pagas antes do vencimento, compra por compra, e a decisão D4 (fatura desfeita
+// na revisão nunca é paga pela data; o Início pergunta). Dados fictícios gravados como uma versão antiga os deixaria.
+try {
+  const ctx6 = await browser.newContext({ viewport: { width: 412, height: 915 }, deviceScaleFactor: 1, locale: 'pt-BR', timezoneId: 'America/Sao_Paulo' });
+  const p6 = await ctx6.newPage();
+  p6.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message));
+  await p6.clock.setFixedTime(new Date('2026-12-08T15:00:00-03:00'));
+  await p6.goto('http://localhost:4173/');
+  const tab6 = (n) => p6.getByRole('navigation', { name: 'Principal' }).getByRole('button', { name: n, exact: true }).click();
+  const norm = (s) => s.replace(/ /g, ' ');
+  const sheet6 = () => p6.locator('.sheet');
+  const sheetText = async () => norm(await sheet6().innerText());
+  // leitura e escrita direto no banco do navegador (sem eval: a CSP do app proíbe, e deve proibir)
+  const getAll = (store) => p6.evaluate((name) => new Promise((ok, no) => { const r = indexedDB.open('grefinacia'); r.onerror = () => no(r.error); r.onsuccess = () => { const db = r.result; const q = db.transaction(name).objectStore(name).getAll(); q.onsuccess = () => { ok(q.result); db.close(); }; q.onerror = () => no(q.error); }; }), store);
+  const seedDb = (arg) => p6.evaluate(({ card, seed }) => new Promise((ok, no) => { const r = indexedDB.open('grefinacia'); r.onerror = () => no(r.error); r.onsuccess = () => { const db = r.result; const t = db.transaction(['cards', 'transactions'], 'readwrite'); t.objectStore('cards').put(card); for (const x of seed) t.objectStore('transactions').put(x); t.oncomplete = () => { ok(true); db.close(); }; t.onerror = () => no(t.error); }; }), arg);
+  const txs6 = async () => JSON.stringify((await getAll('transactions')).sort((x, y) => x.id.localeCompare(y.id)));
+  const tx6 = async (id) => (await getAll('transactions')).find((t) => t.id === id);
+  const copies6 = async () => (await getAll('safety')).length;
+  await p6.waitForSelector('.logomark');
+  await p6.fill('input[name=saldo]', '1.000,00');
+  await p6.getByRole('button', { name: 'Continuar' }).click();
+  await p6.getByText('Agora não, entrar sem PIN').click();
+  await p6.waitForSelector('nav.nav');
+  const acc = (await getAll('accounts'))[0];
+  const base = { type: 'expense', kind: 'cartao', categoryId: 'compras', paymentMethod: 'credito', cardId: 'k', status: 'paid', paidDate: '2026-11-20', accountId: acc.id };
+  const seed = [
+    { ...base, id: 'e2e-j1', description: 'ALFA MERCADO', amountCents: 12345, date: '2026-11-05', dueDate: '2027-01-07', fitId: 'of:J1', source: 'import', createdAt: 1 },
+    { ...base, id: 'e2e-j2', description: 'BETA FARMA', amountCents: 4000, date: '2026-11-06', dueDate: '2027-01-07', createdAt: 2 },
+    { ...base, id: 'e2e-f1', description: 'STREAMING ACME', amountCents: 3990, date: '2027-01-02', dueDate: '2027-02-07', recurrenceId: 'r-e2e', recurrenceMonth: '2027-01', paidDate: undefined, accountId: undefined, createdAt: 3 },
+  ];
+  await seedDb({ card: { id: 'k', name: 'Cartão Roxo', closingDay: 30, dueDay: 7, accountId: acc.id }, seed: seed.map((x) => JSON.parse(JSON.stringify(x))) });
+  await p6.reload();
+  await p6.waitForSelector('nav.nav');
+  await tab6('Movimentações');
+  await p6.waitForTimeout(400);
+  const alert6 = p6.locator('button.alert', { hasText: 'marcadas como pagas' });
+  ok((await alert6.count()) === 1 && norm(await alert6.innerText()).includes('2 faturas que ainda não venceram'), 'revisão: aviso das faturas pagas antes do vencimento (dados de versão antiga)');
+  const before6 = await txs6();
+  const copiesBefore = await copies6();
+  await alert6.click();
+  await p6.waitForTimeout(400);
+  let r6 = await sheetText();
+  ok((await txs6()) === before6 && (await copies6()) === copiesBefore, 'revisão: abrir não altera nada (lançamentos e cópias iguais)');
+  const jan = sheet6().locator('[data-bill="2027-01-07"]');
+  const alfa = norm(await jan.locator('[data-tx="e2e-j1"]').innerText());
+  ok(norm(await jan.innerText()).includes('Janeiro de 2027 · vence 07/01/2027') && alfa.includes('ALFA MERCADO') && alfa.includes('R$ 123,45') && alfa.includes('Cartão Roxo') && alfa.includes('20/11/2026') && alfa.includes(acc.name) && alfa.includes('Banco (conexão)'), 'revisão: cartão, mês, compra, valor, data em que foi paga, conta e origem');
+  const strm = norm(await sheet6().locator('[data-tx="e2e-f1"]').innerText());
+  ok((strm.match(/não disponível/g) || []).length === 2 && strm.includes('Recorrente') && norm(await jan.locator('[data-tx="e2e-j2"]').innerText()).includes('Lançado à mão'), 'revisão: "não disponível" quando falta a data ou a conta; origem recorrente e lançado à mão');
+  await sheet6().screenshot({ path: 'shots/p5-revisao.png' });
+  // desfazer uma compra: confirmação; Cancelar volta para a revisão sem mudar nada
+  await jan.locator('[data-tx="e2e-j2"]').getByRole('button', { name: 'Desfazer esta compra' }).click();
+  await p6.waitForTimeout(300);
+  r6 = await sheetText();
+  ok((await sheet6().locator('header h2').innerText()) === 'Desfazer pagamento' && r6.includes('R$ 40,00 · 1 compra') && r6.includes('As outras compras não mudam') && r6.includes('cópia de segurança'), 'revisão: desfazer pede confirmação, mostra o valor e a cópia de segurança');
+  await p6.screenshot({ path: 'shots/p5-desfazer.png' });
+  await sheet6().getByRole('button', { name: 'Cancelar' }).click();
+  await p6.waitForTimeout(300);
+  ok((await sheet6().locator('header h2').innerText()) === 'Revisão das faturas' && (await txs6()) === before6, 'revisão: Cancelar volta para a revisão e nada muda');
+  await jan.locator('[data-tx="e2e-j2"]').getByRole('button', { name: 'Desfazer esta compra' }).click();
+  await sheet6().getByRole('button', { name: 'Desfazer', exact: true }).click();
+  await p6.waitForTimeout(800);
+  const j2 = await tx6('e2e-j2');
+  const j1 = await tx6('e2e-j1');
+  ok(j2.status === 'pending' && j2.paidVia === 'desfeito' && j2.paidDate === undefined && j1.status === 'paid' && j1.paidDate === '2026-11-20' && !j1.paidVia && (await copies6()) >= Math.min(copiesBefore + 1, 3), 'revisão: desfazer BETA FARMA não mexe na ALFA MERCADO; cópia de segurança feita');
+  // depois de confirmar, a revisão continua aberta; manter a outra fatura
+  ok((await sheet6().locator('header h2').innerText()) === 'Revisão das faturas' && (await jan.locator('[data-tx]').count()) === 1, 'revisão: depois de confirmar volta para a revisão, com a compra desfeita fora da lista');
+  await sheet6().locator('[data-tx="e2e-f1"]').getByRole('button', { name: 'Manter esta' }).click();
+  await sheet6().getByRole('button', { name: 'Manter', exact: true }).click();
+  await p6.waitForTimeout(800);
+  const f1 = await tx6('e2e-f1');
+  ok(f1.status === 'paid' && f1.paidVia === 'app' && f1.paidDate === undefined && (await sheet6().locator('[data-bill="2027-02-07"]').count()) === 0, 'revisão: "Manter" deixa como estava (paga) e tira a fatura da revisão');
+  r6 = await sheetText();
+  ok(r6.includes('Faturas desfeitas na revisão') && r6.includes('Vence 07/01/2027. O app não a marca como paga pela data.') && r6.includes('Histórico da revisão') && r6.includes('Pagamento desfeito') && r6.includes('Mantida como paga') && (await sheet6().locator('[data-bill="2027-02-07"]').count()) === 0, 'revisão: histórico e fatura desfeita (D4) listados');
+  await sheet6().screenshot({ path: 'shots/p5-historico.png' });
+  // D4: depois do vencimento continua a pagar e o Início pergunta
+  await p6.clock.setFixedTime(new Date('2027-01-09T09:00:00-03:00'));
+  await p6.reload();
+  await p6.waitForSelector('nav.nav');
+  await p6.waitForTimeout(500);
+  const ask6 = p6.locator('button.alert', { hasText: 'Foi paga?' });
+  ok((await ask6.count()) === 1 && norm(await ask6.innerText()).includes('A fatura de Cartão Roxo venceu. Foi paga?') && (await tx6('e2e-j2')).status === 'pending', 'D4: venceu, continua a pagar (nunca pela data) e o Início pergunta');
+  await ask6.scrollIntoViewIfNeeded();
+  await p6.screenshot({ path: 'shots/p5-pergunta.png' });
+  const beforeAns = await txs6();
+  await ask6.click();
+  await p6.waitForTimeout(300);
+  ok((await sheetText()).includes('O banco ainda não mostrou o pagamento desta fatura.') && await sheet6().getByRole('button', { name: 'Confirmar' }).isDisabled(), 'D4: a pergunta explica que não há comprovante do banco e não vem respondida');
+  await sheet6().getByRole('radio', { name: 'Paguei só uma parte ou o mínimo' }).click();
+  await sheet6().screenshot({ path: 'shots/p5-resposta.png' });
+  await sheet6().getByRole('button', { name: 'Confirmar' }).click();
+  await p6.waitForTimeout(800);
+  ok((await ask6.count()) === 0 && (await txs6()) === beforeAns, 'D4: "só uma parte ou o mínimo" não associa nem muda lançamento; a pergunta some');
+  // perguntar de novo e responder que pagou tudo
+  await tab6('Movimentações');
+  await p6.waitForTimeout(300);
+  await p6.locator('button.row', { hasText: 'Revisão das faturas' }).click();
+  await p6.waitForTimeout(300);
+  await sheet6().getByRole('button', { name: 'Perguntar de novo' }).click();
+  await p6.waitForTimeout(600);
+  await sheet6().getByRole('button', { name: 'Responder' }).click();
+  await p6.waitForTimeout(300);
+  await sheet6().getByRole('radio', { name: 'Sim, paguei a fatura toda' }).click();
+  await sheet6().locator('input[type=date]').fill('2027-01-07');
+  await sheet6().getByRole('button', { name: 'Confirmar' }).click();
+  await p6.waitForTimeout(800);
+  const j2b = await tx6('e2e-j2');
+  ok(j2b.status === 'paid' && j2b.paidVia === 'app' && j2b.paidDate === '2027-01-07' && j2b.accountId === acc.id && (await tx6('e2e-j1')).paidDate === '2026-11-20', 'D4: "paguei a fatura toda" marca só a compra desfeita, na data e conta escolhidas');
+  ok((await sheetText()).includes('Paga: você confirmou o pagamento em 07/01/2027'), 'D4: a revisão mostra a fatura como paga por sua confirmação');
+  await sheet6().getByRole('button', { name: 'Fechar' }).click();
+  await p6.waitForTimeout(300);
+  await tab6('Início');
+  await p6.waitForTimeout(300);
+  ok((await p6.locator('button.alert', { hasText: 'Foi paga?' }).count()) === 0, 'D4: respondida, a pergunta não volta');
+  await ctx6.close();
+} catch (e) { errors.push('EXCEPTION (faturas) ' + e.message); }
 console.log('\nERROS:', errors.length ? errors : 'nenhum');
 await browser.close(); srv.kill();
 process.exit(errors.length ? 1 : 0);

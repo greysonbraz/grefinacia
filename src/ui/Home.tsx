@@ -16,6 +16,7 @@ import { Health, Hero, InvestSummary, MarketStrip, MonthPulse, Shortcuts, Subscr
 import { NextMonthCard, SpendingCard } from './home/Month';
 import { Analyses } from './home/Analyses';
 import { SalaryAlerts } from './SalaryBank';
+import { BillDueAlerts } from './BillReview';
 
 const greeting = (h: number) => (h < 5 ? 'Boa noite' : h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite');
 
@@ -67,6 +68,7 @@ export function Home({ nav }: { nav: Nav }) {
           <MarketStrip />
 
           <SalaryAlerts />
+          <BillDueAlerts />
           {o.salaryPending && (
             <button className="alert good" onClick={async () => { await markPaid(o.salaryPending!); toast('Salário registrado como recebido'); }}>
               <Banknote size={20} />

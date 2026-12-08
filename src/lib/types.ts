@@ -77,9 +77,10 @@ export interface Transaction {
   fitId?: string; // identificador do banco para o lançamento (evita importar duas vezes)
   /**
    * Como a compra no cartão foi marcada como paga (Etapa 1a): 'app' = botão Pagar; 'vencimento' = cartão ligado ao
-   * banco, considerado pago no vencimento; 'desfeito' = você desfez o pagamento (não é marcado de novo sozinho).
+   * banco, considerado pago no vencimento; 'desfeito' = você desfez o pagamento (não é marcado de novo sozinho);
+   * 'banco' = fatura desfeita na revisão cujo pagamento o banco confirmou com correspondência segura (1.29.3, D4).
    */
-  paidVia?: 'app' | 'vencimento' | 'desfeito';
+  paidVia?: 'app' | 'vencimento' | 'desfeito' | 'banco';
   createdAt: number;
 }
 
@@ -486,6 +487,52 @@ export interface SalaryLink {
   keptAt?: string;
 }
 
+/**
+ * Revisão das faturas pagas antes do vencimento (1.29.3, Parte 5). Fica nas configurações (vai junto no backup e na
+ * nuvem cifrada); nenhum lançamento é criado por aqui.
+ */
+export interface BillReviewEntry {
+  id: string;
+  at: string; // data e hora ISO
+  /** manter/desfazer = revisão; paga/parcial/nao_paga = sua resposta no vencimento; banco = reconhecido pelo banco; reabrir = perguntar de novo */
+  action: 'manter' | 'desfazer' | 'paga' | 'parcial' | 'nao_paga' | 'banco' | 'reabrir';
+  scope: 'compra' | 'fatura';
+  cardId: string;
+  dueDate: ISODate;
+  /** cada compra como estava antes da ação (o histórico do pagamento marcado fica guardado aqui) */
+  items: { txId: string; description: string; amountCents: Cents; status: 'paid' | 'pending'; paidDate?: ISODate; accountId?: string; paidVia?: Transaction['paidVia'] }[];
+  /** comprovante do banco usado (reconhecimento) */
+  evidenceFitId?: string;
+  /** "Voltar como estava" usado nesta ação */
+  revertedAt?: string;
+}
+/** Fatura que você desfez na revisão (decisão D4): nunca é paga só pela data; o app pergunta ou reconhece pelo banco. */
+export interface UndoneBill {
+  id: string;
+  cardId: string;
+  dueDate: ISODate;
+  at: string;
+  answer?: 'paga' | 'parcial' | 'nao_paga' | 'banco';
+  answeredAt?: string;
+  paidDate?: ISODate;
+  accountId?: string;
+  evidenceFitId?: string;
+  /** você viu o aviso de pagamento reconhecido pelo banco */
+  seenAt?: string;
+}
+/** Pagamento de fatura informado pelo banco: só comprovante, nunca vira lançamento (não mexe em saldo, receitas ou despesas). */
+export interface BankBillPayment {
+  fitId: string;
+  /** cartao = "pagamento recebido" na fatura; conta = "pagamento de fatura" no extrato da conta */
+  side: 'cartao' | 'conta';
+  cardId?: string;
+  accountId?: string;
+  date: ISODate;
+  amountCents: Cents;
+  description: string;
+  at: string;
+}
+
 export interface Settings {
   onboarded: boolean;
   theme: 'dark' | 'light' | 'system';
@@ -569,6 +616,8 @@ export interface Settings {
     autoPaySince?: ISODate;
   };
   analysis: { ignoredDuplicates: string[]; /** lançamentos que parecem pagamento de fatura e você decidiu manter */ keptInvoicePayments?: string[] };
+  /** Revisão das faturas (1.29.3, Parte 5): histórico, faturas desfeitas (D4) e comprovantes de pagamento do banco. */
+  bills?: { review: BillReviewEntry[]; undone: UndoneBill[]; payments: BankBillPayment[] };
   /** Desafios financeiros que você aceitou (progresso calculado dos seus lançamentos reais). */
   challenges: Challenge[];
   importRules: { pattern: string; categoryId: string }[]; // "descrição contém" → categoria, aprendido nas importações // pares "idA|idB" que o usuário disse não serem cobrança em dobro

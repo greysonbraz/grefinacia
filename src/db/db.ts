@@ -89,6 +89,57 @@ function cleanThirteenth(list: unknown): ThirteenthMark[] | undefined {
   }).slice(-60);
 }
 
+const isDay = (v: unknown): v is string => typeof v === 'string' && ISO_DAY.test(v);
+const optStr = <T extends object>(o: T, keys: (keyof T)[]): T => {
+  const out = { ...o };
+  for (const k of keys) if (out[k] !== undefined && (typeof out[k] !== 'string' || !out[k])) delete out[k];
+  return out;
+};
+const PAID_VIA = ['app', 'vencimento', 'desfeito', 'banco'];
+const REVIEW_ACTIONS = ['manter', 'desfazer', 'paga', 'parcial', 'nao_paga', 'banco', 'reabrir'];
+const ANSWERS = ['paga', 'parcial', 'nao_paga', 'banco'];
+
+/**
+ * Revisão das faturas (1.29.3, Parte 5): descarta o que estiver torto (backup antigo não tem nada disso) e limita o
+ * tamanho. Histórico: últimos 400 registros; faturas desfeitas: 120; comprovantes do banco: 200.
+ */
+export function cleanBillsReview(v: unknown): Settings['bills'] {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const x = v as Record<string, unknown>;
+  const str = (s: unknown) => typeof s === 'string' && s.length > 0;
+  const cents = (c: unknown) => Number.isInteger(c);
+  const review = (Array.isArray(x.review) ? x.review : []).filter((e) => {
+    if (!e || typeof e !== 'object') return false;
+    const r = e as Record<string, unknown>;
+    return str(r.id) && str(r.at) && REVIEW_ACTIONS.includes(r.action as string) && (r.scope === 'compra' || r.scope === 'fatura') && str(r.cardId) && isDay(r.dueDate) && Array.isArray(r.items);
+  }).map((e) => {
+    const r = optStr(e as NonNullable<Settings['bills']>['review'][number], ['evidenceFitId', 'revertedAt']);
+    const items = r.items.filter((i) => i && str(i.txId) && typeof i.description === 'string' && cents(i.amountCents) && (i.status === 'paid' || i.status === 'pending')).map((i) => {
+      const o = optStr(i, ['accountId']);
+      if (o.paidDate !== undefined && !isDay(o.paidDate)) delete o.paidDate;
+      if (o.paidVia !== undefined && !PAID_VIA.includes(o.paidVia)) delete o.paidVia;
+      return o;
+    });
+    return { ...r, items };
+  }).slice(-400);
+  const undone = (Array.isArray(x.undone) ? x.undone : []).filter((e) => {
+    if (!e || typeof e !== 'object') return false;
+    const r = e as Record<string, unknown>;
+    return str(r.id) && str(r.cardId) && isDay(r.dueDate) && str(r.at);
+  }).map((e) => {
+    const r = optStr(e as NonNullable<Settings['bills']>['undone'][number], ['answeredAt', 'accountId', 'evidenceFitId', 'seenAt']);
+    if (r.answer !== undefined && !ANSWERS.includes(r.answer)) delete r.answer;
+    if (r.paidDate !== undefined && !isDay(r.paidDate)) delete r.paidDate;
+    return r;
+  }).slice(-120);
+  const payments = (Array.isArray(x.payments) ? x.payments : []).filter((e) => {
+    if (!e || typeof e !== 'object') return false;
+    const r = e as Record<string, unknown>;
+    return str(r.fitId) && (r.side === 'cartao' || r.side === 'conta') && isDay(r.date) && cents(r.amountCents) && (r.amountCents as number) > 0 && typeof r.description === 'string' && str(r.at);
+  }).map((e) => optStr(e as NonNullable<Settings['bills']>['payments'][number], ['cardId', 'accountId'])).slice(-200);
+  return { review, undone, payments };
+}
+
 /** Completa configurações salvas (ou vindas de um backup antigo) com os padrões do que ainda não existia. */
 export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
   const s = saved ?? {};
@@ -126,6 +177,7 @@ export function mergeSettings(saved: Partial<Settings> | undefined): Settings {
     importRules: Array.isArray(s.importRules) ? s.importRules.filter((r) => r && typeof r.pattern === 'string' && r.pattern && typeof r.categoryId === 'string').slice(-300) : [],
     analysis: { ignoredDuplicates: Array.isArray(s.analysis?.ignoredDuplicates) ? s.analysis.ignoredDuplicates.filter((x) => typeof x === 'string').slice(-500) : [], keptInvoicePayments: Array.isArray(s.analysis?.keptInvoicePayments) ? s.analysis.keptInvoicePayments.filter((x) => typeof x === 'string').slice(-500) : [] },
     budgets: { ...s.budgets },
+    bills: cleanBillsReview(s.bills),
   };
 }
 
