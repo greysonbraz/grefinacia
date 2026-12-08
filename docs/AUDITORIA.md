@@ -73,7 +73,7 @@ Base: auditoria visual de 28/11, vídeo de uso de 29/11 (2 min, 83 quadros anali
 |---|---|
 | 0 | Merge 1.28.0 no `main` — **feito em 29/11 (PR nº 15, `3e88953`)** |
 | 1a | Correções de dinheiro: F1, F2, F4 (+ F13 e F14, encontrados ao preparar a etapa: editar parcela ou mudar os dias do cartão devolvia a parcela à primeira fatura) — **integrada em 29/11 (PR nº 16, `a62c36d`, 1.29.0)** |
-| 1b | Previsão e classificação, em partes: 1b.1 F3 salário — **concluída em 29/11 na branch `claude/etapa-1b-previsao` (1.29.1; revisão 1.29.2 em 30/11; complemento 1.29.3 em 7 partes desde 04/12, partes 1, 2 e 3 aprovadas, parte 4 pronta em 08/12 aguardando avaliação: Previsto só para leitura em Movimentações), aguardando teste no aparelho e aprovação**; 1b.2 F7; 1b.3 F8; 1b.4 F9 |
+| 1b | Previsão e classificação, em partes: 1b.1 F3 salário — **concluída em 29/11 na branch `claude/etapa-1b-previsao` (1.29.1; revisão 1.29.2 em 30/11; complemento 1.29.3 em 7 partes desde 04/12, partes 1, 2 e 3 aprovadas, parte 4 aprovada: Previsto só para leitura em Movimentações; parte 5 autorizada: revisão das 8 faturas, D4), aguardando teste no aparelho e aprovação**; 1b.2 F7; 1b.3 F8; 1b.4 F9 |
 | 1c | Dividendos e banco: F5, F6, F10 |
 | A | Base visual: V1, V2, V3, V4, V9, V10 |
 | B | Navegação: barra curta, Investir 3 abas, Planejar 5 (V5, V12) |
