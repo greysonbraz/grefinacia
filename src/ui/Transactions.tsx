@@ -3,6 +3,7 @@ import { Plus, Search, Repeat, CreditCard, FileUp, ArrowDownLeft, ArrowUpRight, 
 import { ImportStatement } from './Import';
 import { CardBills } from './CardBills';
 import { ThirteenthTxActions } from './SalaryBank';
+import { FORECAST_MAX_MONTHS, forecastMonth, forecastRows, type ForecastItemKind } from '../domain/analysis';
 import { Agenda } from './Agenda';
 import { TransferForm } from './Settings';
 import { bankBillsFor, defaultAccountId, deleteRecurrence, deleteWithScope, ignoreTransfer, keepInvoicePayment, keepPrepaidBill, markPaid, remove, rollDay, saveTransaction, syncedCardIds, toast, undoInvoicePayment, updateSettings, upsert, useStore } from '../state/store';
@@ -23,7 +24,7 @@ import { scanQrCode, scanReceipt } from '../services/native';
 import { parseNfceQr } from '../domain/nfce';
 import { fetchNfce } from '../services/nfce';
 import { isNative } from '../services/platform';
-import { BrandMark, ChartBox, cssVar, Empty, Field, Full, Ico, Progress, Legend, MoneyInput, MonthNav, Seg, seriesColors, Sheet, SwitchRow } from './kit';
+import { BrandMark, ChartBox, cssVar, Empty, Field, Full, Ico, Progress, Legend, MoneyInput, MonthNav, Note, Seg, seriesColors, Sheet, SwitchRow } from './kit';
 
 type Filter = 'todas' | 'receitas' | 'despesas' | 'transferencias' | 'pendentes';
 const INCOME_KINDS: TxKind[] = ['salario', 'hora_extra', 'adicional', 'outro_rendimento'];
@@ -89,6 +90,7 @@ export function Transactions({ initial }: { initial?: string } = {}) {
           {cardOut > 0 ? `${formatBRL(cardOut)} lançados no cartão com data neste mês contam no mês da fatura.` : ''}
         </div>
       )}
+      <ForecastArea ym={ym} />
       <Seg value={view} onChange={setView} options={[['lista', 'Lançamentos'], ['calendario', 'Calendário'], ['graficos', 'Gráficos'], ['recorrentes', 'Recorrentes']]} />
 
       {view === 'lista' && (
@@ -501,6 +503,48 @@ function MoveSheet({ t, onClose }: { t: Transfer; onClose: () => void }) {
       <div className="btnrow"><button className="btn danger" onClick={async () => { if (typeof window.confirm === 'function' && !window.confirm('Desfazer esta transferência? O saldo da conta volta ao que era.')) return; if (t.fitId) await ignoreTransfer(t); else await remove('transfers', t.id); toast(t.fitId ? 'Transferência ignorada (não volta na sincronização)' : 'Transferência desfeita'); onClose(); }}>{t.fitId ? 'Ignorar' : 'Desfazer'}</button></div>
       {t.fitId && <div className="hint">Veio do banco: fica em Ajustes → Conexão bancária → Ignorados, onde dá para restaurar.</div>}
     </Sheet>
+  );
+}
+
+const FORECAST_KIND: Record<ForecastItemKind, string> = { lancado: 'lançado', recorrente: 'recorrente, ainda não lançado', divida: 'parcela de dívida cadastrada', dia_a_dia: 'média dos últimos meses' };
+
+/**
+ * "Previsto (não é dinheiro recebido)" nos meses futuros (1.29.3, parte 4): a mesma conta da Previsão de caixa do
+ * Raio-X, com a lista do que compõe cada valor. Só leitura: nada é gravado, nenhum lançamento é criado e nada entra
+ * em Receitas ou Despesas.
+ */
+function ForecastArea({ ym }: { ym: string }) {
+  const data = useStore((s) => s.data);
+  const today = useStore((s) => s.today);
+  const mode = useStore((s) => s.settings.cardMonth);
+  const [open, setOpen] = useState(false);
+  const f = useMemo(() => forecastMonth(data, today, ym), [data, today, ym, mode]);
+  const rows = useMemo(() => (f ? forecastRows(f.items, data.cards) : []), [f, data.cards]);
+  if (ym <= monthOf(today)) return null;
+  const title = 'Previsto (não é dinheiro recebido)';
+  if (!f) return <div className="hint" style={{ margin: '-4px 4px 10px' }}>O previsto vai até {FORECAST_MAX_MONTHS - 1} meses à frente, como na Previsão de caixa do Raio-X.</div>;
+  if (data.accounts.length === 0) return <section className="card" aria-label={title}><h2>{title}</h2><div className="hint">Cadastre suas contas com o saldo de hoje (Ajustes → Contas) para ver o previsto.</div></section>;
+  const out = f.fixedCents + f.debtCents + f.variableCents;
+  const parts = [f.fixedCents ? `contas e recorrentes ${formatBRL(f.fixedCents)}` : '', f.debtCents ? `dívidas ${formatBRL(f.debtCents)}` : '', f.variableCents ? `dia a dia ${formatBRL(f.variableCents)}` : ''].filter(Boolean);
+  return (
+    <section className="card forecast" aria-label={title}>
+      <div className="cardhead"><div><h2>{title}</h2><div className="hint">Só leitura. Não entra em Receitas e Despesas acima.</div></div></div>
+      <div className="kv"><span>Entra (previsto)</span><b className="num">{formatBRL(f.incomeCents)}</b></div>
+      <div className="kv"><span>Sai (previsto){parts.length ? <><br /><span className="hint">{parts.join(' · ')}</span></> : null}</span><b className="num">{formatBRL(out)}</b></div>
+      <div className="kv"><span>Saldo previsto no fim do mês</span><b className={'num ' + (f.endBalanceCents < 0 ? 'neg' : '')}>{formatBRL(f.endBalanceCents)}</b></div>
+      {rows.length > 0 && <div className="btnrow"><button className="btn ghost sm" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? 'Esconder a lista' : `Ver o que compõe (${rows.length})`}</button></div>}
+      {open && (
+        <div className="group" style={{ marginTop: 8 }}>
+          {rows.map((r) => (
+            <div className="row" key={r.key}>
+              <div className="mid"><div className="t">{r.label}</div><div className="s" style={{ whiteSpace: 'normal' }}>{r.date ? `${r.type === 'income' ? '' : 'vence '}${formatDayMonth(r.date)} · ` : ''}{FORECAST_KIND[r.kind]}{r.count > 1 ? ` · ${r.count} compras` : ''}</div></div>
+              <div className="end"><div className="num mut">{r.type === 'income' ? '+' : '−'}{formatBRL(r.amountCents)}</div><span className="badge">previsto</span></div>
+            </div>
+          ))}
+        </div>
+      )}
+      <Note>Mesma conta da Previsão de caixa do Raio-X: parte do saldo de hoje ({formatBRL(f.startCents)}) e soma mês a mês o que falta receber e pagar, as recorrentes, as parcelas de dívidas e o gasto do dia a dia estimado. Nada aqui é gravado nem é dinheiro recebido.</Note>
+    </section>
   );
 }
 

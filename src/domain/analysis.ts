@@ -226,6 +226,24 @@ export interface CashForecast {
   lowest: ForecastMonth | null;
 }
 
+/** De onde vem cada valor previsto (1.29.3, parte 4): só leitura, nada disso é gravado. */
+export type ForecastItemKind = 'lancado' | 'recorrente' | 'divida' | 'dia_a_dia';
+export interface ForecastItem {
+  kind: ForecastItemKind;
+  type: 'income' | 'expense';
+  description: string;
+  amountCents: Cents;
+  date?: ISODate; // vencimento (despesa) ou data (receita); a estimativa do dia a dia não tem data
+  txId?: string;
+  recurrenceId?: string;
+  debtId?: string;
+  cardId?: string;
+  overdue?: boolean; // conta atrasada que entra no mês atual
+}
+export interface ForecastMonthDetail extends ForecastMonth {
+  items: ForecastItem[];
+}
+
 /**
  * Saldo das contas mês a mês, de hoje até `count` meses à frente:
  *   saldo de hoje + o que falta receber − o que falta pagar (lançado ou recorrente) − parcelas de dívidas − gasto do dia a dia estimado.
@@ -233,6 +251,58 @@ export interface CashForecast {
  * Parcelas de dívidas só entram se não houver um lançamento com o nome da dívida no mesmo mês (para não contar em dobro).
  */
 export function cashForecast(data: AppData, today: ISODate, count: number): CashForecast {
+  return forecastCore(data, today, count, false);
+}
+
+/** Quantos meses à frente o "Previsto" de Movimentações mostra (o mesmo alcance máximo do Raio-X). */
+export const FORECAST_MAX_MONTHS = 12;
+
+/**
+ * "Previsto (não é dinheiro recebido)" de um mês futuro em Movimentações (1.29.3, parte 4): a MESMA conta da previsão
+ * de caixa do Raio-X (os totais e o saldo são os do Raio-X para aquele mês), com a lista do que compõe cada valor.
+ * Só leitura: nada é gravado, nenhum lançamento é criado e nada entra em Receitas ou Despesas.
+ * Devolve null para o mês atual, meses passados e meses além do alcance do Raio-X.
+ */
+export function forecastMonth(data: AppData, today: ISODate, ym: YearMonth): (ForecastMonthDetail & { startCents: Cents }) | null {
+  const cur = monthOf(today);
+  if (ym <= cur) return null;
+  const count = monthRange(cur, ym).length;
+  if (count > FORECAST_MAX_MONTHS) return null;
+  const f = forecastCore(data, today, count, true);
+  return { ...(f.months[count - 1] as ForecastMonthDetail), startCents: f.startCents };
+}
+
+/** Uma linha da lista do "Previsto": compras do cartão da mesma fatura ficam juntas (a soma não muda). */
+export interface ForecastRow {
+  key: string;
+  kind: ForecastItemKind;
+  type: 'income' | 'expense';
+  label: string;
+  amountCents: Cents;
+  date?: ISODate;
+  count: number;
+}
+export function forecastRows(items: ForecastItem[], cards: { id: string; name: string }[]): ForecastRow[] {
+  const rows: ForecastRow[] = [];
+  const bills = new Map<string, ForecastRow>();
+  for (const it of items) {
+    if (it.kind === 'lancado' && it.type === 'expense' && it.cardId) {
+      const key = `fatura|${it.cardId}|${it.date ?? ''}`;
+      const row = bills.get(key);
+      if (row) { row.amountCents += it.amountCents; row.count += 1; continue; }
+      const name = cards.find((c) => c.id === it.cardId)?.name ?? 'cartão';
+      const r: ForecastRow = { key, kind: 'lancado', type: 'expense', label: `Fatura ${name}`, amountCents: it.amountCents, date: it.date, count: 1 };
+      bills.set(key, r);
+      rows.push(r);
+      continue;
+    }
+    rows.push({ key: `${it.kind}|${it.txId ?? it.recurrenceId ?? it.debtId ?? 'estimativa'}`, kind: it.kind, type: it.type, label: it.description, amountCents: it.amountCents, date: it.date, count: 1 });
+  }
+  const order = (r: ForecastRow) => (r.type === 'income' ? 0 : r.kind === 'dia_a_dia' ? 2 : 1);
+  return rows.sort((a, b) => order(a) - order(b) || (a.date ?? '').localeCompare(b.date ?? '') || b.amountCents - a.amountCents);
+}
+
+function forecastCore(data: AppData, today: ISODate, count: number, collect: boolean): CashForecast {
   const ym = monthOf(today);
   const months = monthRange(ym, addMonthsYM(ym, count - 1));
   const start = totalBalance(data);
@@ -251,6 +321,7 @@ export function cashForecast(data: AppData, today: ISODate, count: number): Cash
   months.forEach((m, idx) => {
     let income = 0, fixed = 0, debt = 0;
     const descs: string[] = [];
+    const items: ForecastItem[] = [];
     for (const t of data.transactions) {
       if (t.status !== 'pending') continue;
       const tm = pendingIn(t);
@@ -261,6 +332,7 @@ export function cashForecast(data: AppData, today: ISODate, count: number): Cash
         fixed += t.amountCents;
         descs.push(normDesc(t.description));
       }
+      if (collect) items.push({ kind: 'lancado', type: t.type, description: t.description, amountCents: t.amountCents, date: t.type === 'expense' ? effectiveDue(t) : t.date, txId: t.id, ...(t.cardId ? { cardId: t.cardId } : {}), ...(tm < m ? { overdue: true } : {}) });
     }
     for (const r of data.recurrences) {
       if (!r.active || r.startMonth > m || (r.endMonth && r.endMonth < m) || r.skipMonths?.includes(m) || existingRec.has(`${r.id}|${m}`)) continue;
@@ -269,6 +341,7 @@ export function cashForecast(data: AppData, today: ISODate, count: number): Cash
         fixed += r.amountCents;
         descs.push(normDesc(r.description));
       }
+      if (collect) items.push({ kind: 'recorrente', type: r.type, description: r.description, amountCents: r.amountCents, date: makeDate(m, r.dayOfMonth), recurrenceId: r.id });
     }
     for (const d of data.debts) {
       if (d.installmentCents <= 0 || d.remainingInstallments <= 0) continue;
@@ -279,13 +352,16 @@ export function cashForecast(data: AppData, today: ISODate, count: number): Cash
       const name = normDesc(d.name);
       if (name && descs.some((x) => x && (x.includes(name) || name.includes(x)))) continue;
       debt += d.installmentCents;
+      if (collect) items.push({ kind: 'divida', type: 'expense', description: d.name, amountCents: d.installmentCents, date: makeDate(m, d.dueDay), debtId: d.id });
     }
     // compras do dia a dia já lançadas para o mês (ex.: cartão que vence nele) já estão em "contas": o estimado só completa a média
     const pendingVariable = data.transactions.filter((t) => t.status === 'pending' && isVariable(t) && pendingIn(t) === m).reduce((s, t) => s + t.amountCents, 0);
     const variable = idx === 0 ? Math.max(variableMonthly - variableBy(m), 0) : Math.max(variableMonthly - pendingVariable, 0);
+    if (collect && variable > 0) items.push({ kind: 'dia_a_dia', type: 'expense', description: 'Gasto do dia a dia (estimativa)', amountCents: variable });
     const net = income - fixed - debt - variable;
     bal += net;
-    out.push({ ym: m, incomeCents: income, fixedCents: fixed, debtCents: debt, variableCents: variable, netCents: net, endBalanceCents: bal });
+    const month: ForecastMonth = { ym: m, incomeCents: income, fixedCents: fixed, debtCents: debt, variableCents: variable, netCents: net, endBalanceCents: bal };
+    out.push(collect ? ({ ...month, items } as ForecastMonthDetail) : month);
   });
   const firstNegative = out.find((x) => x.endBalanceCents < 0)?.ym ?? null;
   const lowest = out.reduce<ForecastMonth | null>((m, x) => (!m || x.endBalanceCents < m.endBalanceCents ? x : m), null);

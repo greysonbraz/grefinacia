@@ -711,6 +711,60 @@ try {
   ok(!sb.includes('Associações') && (await p4.locator('.card', { hasText: '13º salário' }).innerText()).includes('1ª parcela do 13º de 2026'), '13º: sem associação de salário; marcação listada');
   await ctx4.close();
 } catch (e) { errors.push('EXCEPTION (13º) ' + e.message); }
+
+// 1.29.3, parte 4: "Previsto (não é dinheiro recebido)" em Movimentações nos meses futuros, só leitura, com a mesma
+// conta da Previsão de caixa do Raio-X. Navegador separado, data simulada (07/12) e dados fictícios.
+try {
+  const ctx5 = await browser.newContext({ viewport: { width: 412, height: 915 }, deviceScaleFactor: 1, locale: 'pt-BR', timezoneId: 'America/Sao_Paulo' });
+  const p5 = await ctx5.newPage();
+  p5.on('pageerror', (e) => errors.push('PAGEERROR ' + e.message));
+  await p5.clock.setFixedTime(new Date('2026-12-07T15:00:00-03:00'));
+  await p5.goto('http://localhost:4173/');
+  const tab5 = (n) => p5.getByRole('navigation', { name: 'Principal' }).getByRole('button', { name: n, exact: true }).click();
+  const text5 = async () => (await p5.locator('body').innerText()).replace(/ /g, ' ');
+  const area = () => p5.locator('section.card', { hasText: 'Previsto (não é dinheiro recebido)' });
+  const kvVal = async (label) => (await area().locator('.kv', { hasText: label }).locator('b').innerText()).replace(/ /g, ' ');
+  const next = async (k = 1) => { for (let i = 0; i < k; i++) await p5.getByRole('button', { name: 'Próximo mês' }).click(); await p5.waitForTimeout(250); };
+  const flow = async (label) => (await p5.locator('.flow-row', { hasText: label }).first().locator('.num').innerText()).replace(/ /g, ' ');
+  const txCount = () => p5.evaluate(() => new Promise((res) => { const r = indexedDB.open('grefinacia'); r.onsuccess = () => { const q = r.result.transaction('transactions').objectStore('transactions').count(); q.onsuccess = () => { res(q.result); r.result.close(); }; }; r.onerror = () => res(-1); }));
+  await p5.waitForSelector('.logomark');
+  await p5.fill('input[name=saldo]', '1.000,00');
+  await p5.getByRole('button', { name: 'Continuar' }).click();
+  await p5.getByText('Agora não, entrar sem PIN').click();
+  await p5.waitForSelector('nav.nav');
+  await tab5('Planejamento');
+  await p5.fill('input[name=salario]', '3.900,00');
+  await p5.fill('input[name=dia]', '5');
+  await p5.getByRole('button', { name: 'Salvar plano' }).click();
+  await p5.waitForTimeout(800);
+  await tab5('Movimentações');
+  await p5.waitForTimeout(300);
+  ok((await area().count()) === 0, 'previsto: o mês atual não tem a área (Receitas e Despesas de sempre)');
+  const before = await txCount();
+  await next(2); // fevereiro: nada lançado ainda
+  ok((await area().count()) === 1, 'previsto: mês futuro mostra a área "Previsto (não é dinheiro recebido)"');
+  const febIn = await kvVal('Entra (previsto)');
+  const febEnd = await kvVal('Saldo previsto no fim do mês');
+  ok((await flow('Receitas')) === 'R$ 0,00' && febIn === 'R$ 3.900,00', 'previsto: o salário previsto de fevereiro não entra em Receitas (R$ 0,00) e aparece no Previsto (R$ 3.900,00)');
+  await area().getByRole('button', { name: /^Ver o que compõe/ }).click();
+  await p5.waitForTimeout(200);
+  const at = (await area().innerText()).replace(/ /g, ' ');
+  ok(at.includes('Salário') && at.includes('recorrente, ainda não lançado') && at.includes('previsto') && (await area().locator('button.row, input, select').count()) === 0, 'previsto: lista do que compõe, sem botões de ação (só leitura)');
+  await area().scrollIntoViewIfNeeded();
+  await p5.screenshot({ path: 'shots/p4-previsto.png' });
+  await next(10); // dezembro do ano que vem: 12 meses à frente
+  ok((await area().count()) === 0 && (await text5()).includes('O previsto vai até 11 meses à frente'), 'previsto: além do alcance do Raio-X mostra só um aviso');
+  ok((await txCount()) === before, 'previsto: navegar pelos meses futuros não cria nenhum lançamento');
+  // a mesma conta do Raio-X (12 meses)
+  await tab5('Grefinacia AI');
+  await p5.locator('.seg button', { hasText: 'Raio-X' }).first().click();
+  await p5.waitForTimeout(400);
+  await p5.locator('.card', { hasText: 'Previsão de caixa' }).locator('.seg button', { hasText: '12 meses' }).click();
+  await p5.waitForTimeout(300);
+  const row = (await p5.locator('.card', { hasText: 'Previsão de caixa' }).locator('tbody tr', { hasText: 'fev/27' }).innerText()).replace(/ /g, ' ');
+  ok(row.includes(febIn) && row.includes(febEnd), 'previsto: entrada e saldo de fevereiro iguais aos do Raio-X (' + row.replace(/\s+/g, ' ') + ')');
+  await ctx5.close();
+} catch (e) { errors.push('EXCEPTION (previsto) ' + e.message); }
 console.log('\nERROS:', errors.length ? errors : 'nenhum');
 await browser.close(); srv.kill();
 process.exit(errors.length ? 1 : 0);
